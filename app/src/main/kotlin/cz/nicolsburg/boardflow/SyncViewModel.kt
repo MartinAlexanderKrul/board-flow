@@ -19,6 +19,7 @@ import cz.nicolsburg.boardflow.data.SecurePreferences
 import cz.nicolsburg.boardflow.data.SyncForegroundService
 import cz.nicolsburg.boardflow.model.BggCredentials
 import cz.nicolsburg.boardflow.model.CollectionStatusUpdate
+import cz.nicolsburg.boardflow.model.collectionMergeTarget
 import cz.nicolsburg.boardflow.model.GameItem
 import cz.nicolsburg.boardflow.model.withSyncedCollectionEntry
 import cz.nicolsburg.boardflow.model.hasSyncedCollectionStatus
@@ -37,6 +38,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -267,7 +269,9 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
         val resolvedId = extractSheetId(input).trim()
         require(resolvedId.isNotBlank()) { "Paste a Google Sheets URL or spreadsheet ID first." }
         entry("Google Sheets", "Checking spreadsheet access", LogEntry.Type.INFO)
-        val api = GoogleApiClient(getApplication(), account, resolvedId)
+        // The tab is not known yet: a blank name makes the client use the sheet's first tab, the one
+        // that is stored below. (The default name would only work for a tab called GAMES.)
+        val api = GoogleApiClient(getApplication(), account, resolvedId, sheetTabName = "")
         val details = api.getSpreadsheetDetails()
         val headerMap = api.readHeaderMap()
         if (headerMap.isEmpty()) {
@@ -303,8 +307,18 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
     fun syncCsv(account: Account, resolver: ContentResolver, csvUri: Uri) =
         runSync("CSV Sync - tab: ${_sheetTabName.value}") {
             entry("CSV", "Reading file", LogEntry.Type.INFO)
-            val rows = CsvParser.parse(resolver, csvUri)
+            val table = CsvParser.parseTable(resolver, csvUri)
+                ?: throw IllegalStateException("Could not open the file.")
+            // Checked before anything is written: a file without ids would add one empty row per line.
+            check("objectid" in table.headers) {
+                "This file has no 'objectid' column. Export your collection from BoardGameGeek as CSV and pick that file."
+            }
+            val rows = table.rows.filter { !it["objectid"].isNullOrBlank() }
+            val skippedNoId = table.rows.size - rows.size
             entry("CSV", "${rows.size} games found", LogEntry.Type.INFO)
+            if (skippedNoId > 0) {
+                entry("CSV", "$skippedNoId rows without an objectid skipped", LogEntry.Type.INFO)
+            }
             entry("Google Sheets", "Connecting", LogEntry.Type.INFO)
             val api = GoogleApiClient(getApplication(), account, _spreadsheetId.value, _sheetTabName.value)
             val headerMap = api.readHeaderMap()
@@ -312,6 +326,8 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
             val objectidCol = headerMap["objectid"]
                 ?: throw IllegalStateException("No 'objectid' column in sheet header.")
             val sheetById = buildSheetById(allRows, objectidCol)
+            // Sheet rows as read, by game: row numbers move when a row is inserted, the contents do not.
+            val sheetRowsById = sheetById.mapValues { (_, idx) -> allRows.getOrNull(idx).orEmpty() }
             var updated = 0
             var appended = 0
             var failed = 0
@@ -322,13 +338,14 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
                 try {
                     val rowIdx = if (objectid.isBlank()) null else sheetById[objectid]
                     if (rowIdx != null) {
-                        val existing = if (rowIdx < allRows.size) allRows[rowIdx] else emptyList()
+                        val existing = sheetRowsById[objectid].orEmpty()
                         api.writeCsvRow(rowIdx, csvRow, headerMap, existing)
                         entry(name, "Updated - row ${rowIdx + 1}", LogEntry.Type.UPDATED)
                         updated++
                     } else {
-                        sheetById.replaceAll { _, v -> v + 1 }
                         val newRowIdx = api.insertRowAfterHeader()
+                        // Only once the row exists: a failed insert must not shift the known row numbers.
+                        sheetById.replaceAll { _, v -> v + 1 }
                         api.writeCsvRow(newRowIdx, csvRow, headerMap, emptyList())
                         entry(name, "Added - row ${newRowIdx + 1}", LogEntry.Type.INSERTED)
                         if (objectid.isNotBlank()) sheetById[objectid] = newRowIdx
@@ -444,6 +461,7 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
         refreshMutex.withLock {
             _collectionLoading.value = true
             _collectionError.value = null
+            val logStart = _log.value.size
             try {
                 refreshBggPlayHistory()
                 val built = buildCanonicalCollectionSnapshot(forceRefresh = forceRefresh, refreshSleeves = true)
@@ -452,6 +470,10 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
                 _collectionGames.value = merged
                 saveSleevesToSheetIfAvailable(merged)
                 entry("Done", "${merged.size} games ready", LogEntry.Type.DONE)
+                // A refresh with a failed step leaves the time alone, so the next app start tries again.
+                if (_log.value.drop(logStart).none { it.type == LogEntry.Type.ERROR }) {
+                    securePrefs.lastSyncedAt = System.currentTimeMillis()
+                }
                 launch { BggImageCache.preloadAll(getApplication(), merged) }
             } catch (e: CancellationException) {
                 throw e
@@ -460,7 +482,7 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 val cached = readCanonicalSnapshot()
                 _collectionGames.value = cached
-                entry("BGG", fallbackMessage(e, cached.size), fallbackLogType(cached))
+                entry("BGG", fallbackMessage(e, cached.size), fallbackLogType(e, cached))
             } finally {
                 _collectionLoading.value = false
             }
@@ -478,6 +500,7 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
                 val staleThresholdMs = 4L * 60 * 60 * 1000
                 if (lastSync > 0L && System.currentTimeMillis() - lastSync < staleThresholdMs) return@launch
 
+                val errorsBefore = errorCount.get()
                 withSuppressedLogging {
                     refreshBggPlayHistory()
                     val built = buildCanonicalCollectionSnapshot(
@@ -491,9 +514,12 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
                     saveSleevesToSheetIfAvailable(merged)
                     launch { BggImageCache.preloadAll(getApplication(), merged) }
                 }
-                val now = System.currentTimeMillis()
-                _lastSyncedAt.value = now
-                securePrefs.lastSyncedAt = now
+                // A step that failed (offline, BGG busy) leaves the time alone: the next start tries again.
+                if (errorCount.get() == errorsBefore) {
+                    val now = System.currentTimeMillis()
+                    _lastSyncedAt.value = now
+                    securePrefs.lastSyncedAt = now
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -546,7 +572,7 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 val cached = readCanonicalSnapshot()
                 _collectionGames.value = cached
-                entry("BGG", fallbackMessage(e, cached.size), fallbackLogType(cached))
+                entry("BGG", fallbackMessage(e, cached.size), fallbackLogType(e, cached))
             } finally {
                 _collectionLoading.value = false
             }
@@ -587,13 +613,17 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // Counts failed steps even while the log is silenced (the startup refresh), so a refresh that
+    // fetched nothing is not recorded as a sync.
+    private val errorCount = java.util.concurrent.atomic.AtomicInteger()
+
     private fun entry(name: String, status: String, type: LogEntry.Type) {
+        if (type == LogEntry.Type.ERROR) errorCount.incrementAndGet()
         if (suppressLog) return
         // A stopped sync unwinds through steps that may still report the cancellation as a failure.
         if (type == LogEntry.Type.ERROR && syncJob?.isCancelled == true) return
-        val current = _log.value.toMutableList()
-        current.add(LogEntry(name, status, type))
-        _log.value = current
+        // Steps report from several threads; a plain read-then-write would drop entries.
+        _log.update { it + LogEntry(name, status, type) }
     }
 
     private suspend fun <T> withSuppressedLogging(block: suspend () -> T): T {
@@ -613,9 +643,9 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
         SyncForegroundService.start(app, label)
         syncJob = viewModelScope.launch(Dispatchers.IO) {
             _busy.value = true
-            val now = System.currentTimeMillis()
-            _lastSyncedAt.value = now
-            securePrefs.lastSyncedAt = now
+            // Shown as "last synced"; the stored time that gates the automatic startup refresh is only
+            // written by a collection refresh that went through (see refreshCollection).
+            _lastSyncedAt.value = System.currentTimeMillis()
             refreshCredentialState()
             entry(title, "Starting...", LogEntry.Type.HEADER)
             val logStart = _log.value.size
@@ -843,6 +873,8 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
         val objectidCol = headerMap["objectid"]
             ?: throw IllegalStateException("No 'objectid' column in the first sheet.")
         val sheetById = buildSheetById(allRows, objectidCol)
+        // Sheet rows as read, by game: row numbers move when a row is inserted, the contents do not.
+        val sheetRowsById = sheetById.mapValues { (_, idx) -> allRows.getOrNull(idx).orEmpty() }
         var updated = 0
         var appended = 0
         var failed = 0
@@ -855,13 +887,14 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
                         rowIdx,
                         game,
                         headerMap,
-                        if (rowIdx < allRows.size) allRows[rowIdx] else emptyList()
+                        sheetRowsById[game.objectid].orEmpty()
                     )
                     entry(game.objectname, "Updated - row ${rowIdx + 1}", LogEntry.Type.UPDATED)
                     updated++
                 } else {
-                    sheetById.replaceAll { _, v -> v + 1 }
                     val newRowIdx = api.insertRowAfterHeader()
+                    // Only once the row exists: a failed insert must not shift the known row numbers.
+                    sheetById.replaceAll { _, v -> v + 1 }
                     api.writeBggRow(newRowIdx, game, headerMap, emptyList())
                     entry(game.objectname, "Added - row ${newRowIdx + 1}", LogEntry.Type.INSERTED)
                     sheetById[game.objectid] = newRowIdx
@@ -1012,14 +1045,14 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
             .toMutableMap()
 
         updates.forEach { update ->
-            val existingIndex = indexById[update.objectId]
-                ?: indexByName[update.name.trim().lowercase()]
+            val existingIndex = collectionMergeTarget(update.objectId, update.name, indexById, indexByName) { merged[it].objectId }
             val existingItem = existingIndex?.let { merged[it] }
             if (existingItem == null) {
                 merged += update.copy(lastCachedAt = System.currentTimeMillis())
                 val newIndex = merged.lastIndex
                 if (update.objectId.isNotBlank()) indexById[update.objectId] = newIndex
-                indexByName[update.name.trim().lowercase()] = newIndex
+                // The first game of a name keeps the name: a later namesake must not take it over.
+                indexByName.putIfAbsent(update.name.trim().lowercase(), newIndex)
             } else {
                 val mergedItem = mergeGameItem(existingItem, update, source)
                 merged[existingIndex] = mergedItem
@@ -1034,8 +1067,12 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
     private fun requireBggCredentials(): BggCredentials {
         refreshCredentialState()
         return securePrefs.getCredentials()
-            ?: throw IllegalStateException("Set your BGG username and password in Settings first.")
+            ?: throw MissingBggAccountException()
     }
+
+    /** No BGG account is a setup state, not a failed fetch: a sheet-only collection still refreshes cleanly. */
+    private class MissingBggAccountException :
+        IllegalStateException("Set your BGG username and password in Settings first.")
 
     private suspend fun currentOrCachedCollection(): List<GameItem> {
         val current = _collectionGames.value
@@ -1163,7 +1200,7 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
             throw e
         } catch (e: Exception) {
             merged = mergeGameItems(merged, mergeBase, CollectionUpdateSource.BGG)
-            entry("BGG", fallbackMessage(e, mergeBase.size), fallbackLogType(mergeBase))
+            entry("BGG", fallbackMessage(e, mergeBase.size), fallbackLogType(e, mergeBase))
         }
 
         // Google Sheets is secondary — only used when user has Google account and sheet connected
@@ -1182,7 +1219,7 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                entry("Google Sheets", fallbackMessage(e, mergeBase.size), fallbackLogType(mergeBase))
+                entry("Google Sheets", fallbackMessage(e, mergeBase.size), fallbackLogType(e, mergeBase))
             }
         }
 
@@ -1201,7 +1238,7 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: Exception) {
                 merged = mergeGameItems(merged, mergeBase, CollectionUpdateSource.SLEEVES)
-                entry("BGG Sleeves", fallbackMessage(e, mergeBase.size), fallbackLogType(mergeBase))
+                entry("BGG Sleeves", fallbackMessage(e, mergeBase.size), fallbackLogType(e, mergeBase))
             }
         }
 
@@ -1591,8 +1628,10 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun fallbackLogType(cachedGames: List<GameItem>): LogEntry.Type {
-        return if (cachedGames.isEmpty()) LogEntry.Type.ERROR else LogEntry.Type.INFO
+    // A source that could not be fetched is an error even when cached games stand in for it: the run
+    // must not end as a clean "Done" (and "finished" notification) when nothing new was read.
+    private fun fallbackLogType(error: Exception, cachedGames: List<GameItem>): LogEntry.Type {
+        return if (error is MissingBggAccountException && cachedGames.isNotEmpty()) LogEntry.Type.INFO else LogEntry.Type.ERROR
     }
 
     private fun saveSleevesToSheetIfAvailable(games: List<GameItem>) {

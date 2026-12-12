@@ -44,7 +44,8 @@ BoardFlow currently supports all of the following:
 - backup export / import
 - session continuation / play-again flows
 - Quick Setup cheat sheets per game (box -> table -> first turn): player-count and expansion/module-aware steps with quantities, a session-only checklist, "Easy to forget" and "Start playing" cards, and a `Start game` action that starts the play timer. Guides are portable JSON in the repo-root `setup-guides/` folder, bundled into the APK and served as a remote catalog from GitHub
-- challenge notifications via `ChallengeNotificationWorker` (WorkManager): deadline warning (3 days out), completion, and streak-broken alerts; gated on `POST_NOTIFICATIONS` permission
+- challenge notifications via `ChallengeNotificationWorker` (WorkManager): deadline warning (3 days out), completion, and streak-broken alerts; gated on `POST_NOTIFICATIONS` permission. "Play unplayed owned games" needs the collection and gets no notifications (and is left off `StatsWidget`, like streak challenges)
+- widgets are redrawn when the stored plays change (`AppViewModel` -> `AppContainer.refreshWidgets` -> `BoardFlowWidgets.refreshAll`), besides their own repeating alarm, which each receiver cancels in `onDisabled`
 
 When changing the app, keep those flows in mind. A fix in one area often has consequences for history, roster matching, sync, or backup behavior.
 
@@ -76,6 +77,7 @@ Prefer targeted inspection of those files over broad exploration unless the issu
   - lifecycle hooks, activity-result launchers, auth wiring
   - handles `ACTION_QUICK_SCAN` from home-screen widget in both `onCreate` (cold start) and `onNewIntent` (resumed); calls `appViewModel.requestWidgetQuickScan()`
   - `launchMode="singleTop"` so widget taps call `onNewIntent` when the app is already running
+  - the launch intent is handled only when `savedInstanceState == null` (a rotation must not replay a widget tap); a play-import link that arrives in `onNewIntent` goes through `AppViewModel.requestOpenDeepLink` and `AppShell` navigates to it
 - `ui/app/AppShell.kt`
   - app scaffold
   - header
@@ -135,9 +137,9 @@ Prefer targeted inspection of those files over broad exploration unless the issu
   - `SessionMemoryJson.kt` -- `toSessionMemoryOrNull()`, `toJsonString()`, `parseMemoryFromNotes()` extension functions
   - `chronicle/` -- chronicle service pipeline: `SessionChronicleService` (plan + compose), `GeminiChronicleLineGenerator` (Gemini API, 4 retries, model fallback, 2.5 s timeout), `FallbackChronicleComposer` (deterministic offline fallback), `ChronicleLineGenerator` interface, `ChronicleRequest` and `ChronicleAiConfig` data classes
   - `BackupSerializer.kt` -- backup JSON import/export (format version 10; includes `memory` JSON per play; exports players and challenges from Room, and the user's own setup guides and score sheets)
-  - `SecurePreferences.kt` -- encrypted preferences (credentials, settings, roster, session, recognition hints, `chronicle_enabled`, `custom_moods`)
+  - `SecurePreferences.kt` -- encrypted preferences (credentials, settings, roster, session, recognition hints, `chronicle_enabled`, `custom_moods`). If the file cannot be opened (its keystore key is gone) it is deleted and recreated empty instead of crashing on every start (`openPrefs`); `res/xml/data_extraction_rules.xml` keeps it out of backup and device transfer
   - `QrGenerator.kt` -- QR code PNG generation and gallery save
-  - `PlayShareSerializer.kt` -- play encode/decode for QR sharing
+  - `PlayShareSerializer.kt` -- play encode/decode for QR sharing; shares come from anyone, so `ShareCompression.kt` caps the payload and its unpacked size (`inflateBounded`) and `validatedShare()` requires a real ISO date and brings numbers and text lengths into range
   - `BggImageCache.kt` -- thumbnail preload after sync
   - `BggCache.kt` -- file-based BGG collection cache
   - `BggPlaySync.kt` -- top-level BGG play cache refresh function
@@ -217,7 +219,7 @@ Backups can contain:
 - settings (theme, spreadsheet config, sleeve manufacturer preference)
 - optionally sensitive data (BGG password, Gemini API key)
 
-Import is selective: only keys present in the backup JSON are applied; missing keys do not overwrite existing values.
+Import is selective: only keys present in the backup JSON are applied; missing keys do not overwrite existing values. `ImportedBackupData.collectionSnapshot` / `loggedPlays` / `cachedBggPlays` are null when the backup lacks the section, and `AppViewModel.importData` then leaves that data alone. `BackupSerializer.import` reads the whole file before it applies anything (the settings callbacks run last): a file that is not a backup, or has a play, player or game it cannot read, throws `IllegalArgumentException` with a message for the user and changes nothing (`BackupImportTest`). `importData(json, onResult)` reports the outcome; `exportData` is a suspend function that runs on IO.
 
 ## Key Product Flows To Understand
 
@@ -234,6 +236,7 @@ Import is selective: only keys present in the backup JSON are applied; missing k
 - session context may prefill players/location
 - every Play again (Journal play or session, post-save sheet, continue-session banner) opens the same form as picking a game: `setExtractedPlayManual()` (ready player cards fold to one line) and the expansions played with it (`LoggedPlay.expansions`, or the session's last play of the game)
 - AI extraction may prefill players/scores
+- a scan in flight is `AppViewModel.scanJob`; `cancelScan()` (called by `clearExtractedPlay`, `prepareScanFromLogPlay` and when the scanner is left) stops its answer from landing in a later play. The image sent to Gemini is turned upright from its EXIF orientation (`GeminiRepository.uprightBitmap`)
 - `ScanScreen` runs `ScanImageQualityAnalyzer` before sending an image to Gemini; poor scans show a non-blocking "This scan may be hard to read." warning with a reason and "Use anyway" / "Retake" actions
 - expansion / sibling titles detected from name patterns and shown alongside base game
 - Log Play always shows an expansions row for the selected game: name-related collection games, expansions already added, and an `Add expansion` chip opening `ui/common/ExpansionPickerSheet` with the expansions BGG lists for the game (`AppViewModel.expansionsOf`: outbound `boardgameexpansion` links, `ThingDetail.expansions`, stored in `bgg_game_details`; owned first, filter over 8). Picking one also saves the expansion -> base link for pairing. Edit play has the same `Expansions` section: a removed expansion loses its play on save (local delete or BGG delete), an added one gets a new play with the edited result (`AppViewModel.addExpansionPlays`, posted like a new play, following the win-stats setting)
@@ -270,6 +273,8 @@ If the user presses back from `NewPlayScreen` while in correction mode, `exitQui
   - **signature key**: full play hash (game, date, players with scores/colors, location, comments)
   - **history correlation key**: lighter hash (game, date, players, colors) used when score info may differ
 - local plays that match a fetched BGG play are marked as posted; truly orphaned local plays that were deleted on BGG are pruned
+- the rules are pure functions in `model/PlayMerge.kt` (`PlayMergeTest`): `matchLocalCopies` ties a local play to its BGG copy one to one (a BGG play stands for one local play at most, and for none when a local row already holds that BGG id), so a second identical play logged offline stays in the outbox; `mergeBggPlayLists` keeps two plays with different BGG ids apart even when they look the same; `localPlaysDeletedOnBgg` prunes only plays that were already posted locally before the fetch started (`postedLocalPlayIds`), so a play posted during a refresh is not deleted. Edit and delete of a play with a BGG id act on that id alone
+- `BggRepository.getPlays` fails as a whole when any page fails (429 / 5xx are retried with a pause first): the callers replace the cache with the result and prune against it, so a partial list must never come back as success. `refreshBggPlayCache` returns failures as a `Result` and does not throw
 
 ### History
 
@@ -495,6 +500,11 @@ Settings > Scan shows the count of saved player hints and a "Clear player recogn
 - local/offline history should not mutate canonical collection state
 - local unposted plays should remain visible in History until they are posted
 - BGG XML search outside the loaded collection requires the XML API token and should fail quietly to an empty result state if missing/rejected
+- `mergeGameItems` matches an update to a stored game by BGG id; the name is a fallback only when one side has no id (`model/CollectionMerge.kt` `collectionMergeTarget`), so two games that share a name ("Dune" 1979 and 2019) are never merged into one
+- Sheets sync and CSV import shift their row map only after `insertRowAfterHeader()` succeeded and look up a game's existing row contents by id, not by a row number read before rows moved
+- `CsvParser.parseText` (pure, `CsvParserTest`) reads the whole text with one state machine: BOM, comma / semicolon / tab (picked from the header line), quoted line breaks. `syncCsv` stops before writing when the file has no `objectid` column and skips rows without an id
+- a source that could not be fetched during a refresh is logged as an error even when cached games stand in for it (`fallbackLogType`; a missing BGG account with a cache is the one exception), and `securePrefs.lastSyncedAt` (the 4-hour startup gate) is written only by a collection refresh without a failed step
+- `GoogleApiClient` quotes the tab name in every range (`sheetRef()`); `connectExistingSpreadsheet` passes a blank tab name so the sheet's first tab is used; the fixed `drive` / `qr` column positions (`SyncConfig.COL_SHARE_URL` / `COL_QR_IMAGE`) are a fallback only while no other header sits there (`legacyColumn`)
 - player matching should stay explicit unless a match is truly exact
 - sleeve exclusions are per-game and stored in `SecurePreferences`; respect them in both display and export
 

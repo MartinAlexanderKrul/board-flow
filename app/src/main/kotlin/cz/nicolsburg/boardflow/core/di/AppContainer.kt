@@ -54,6 +54,9 @@ class AppContainer private constructor(context: Context) {
     /** Lets [BggPlayPostWorker] post plays that were saved without reaching BGG. */
     fun scheduleUnpostedPlayPost() = BggPlayPostWorker.enqueue(appContext)
 
+    /** Redraws the home-screen widgets from the stored plays. */
+    suspend fun refreshWidgets() = cz.nicolsburg.boardflow.ui.widget.BoardFlowWidgets.refreshAll(appContext)
+
     companion object {
         @Volatile private var instance: AppContainer? = null
 

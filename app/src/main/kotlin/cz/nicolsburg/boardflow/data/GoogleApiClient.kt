@@ -93,7 +93,7 @@ class GoogleApiClient(
         batchWrite(
             listOf(
                 ValueRange()
-                    .setRange("${activeSheetName()}!1:1")
+                    .setRange("${sheetRef()}!1:1")
                     .setValues(listOf(headers))
             )
         )
@@ -117,7 +117,7 @@ class GoogleApiClient(
     }
 
     fun readHeaderMap(): Map<String, Int> {
-        val range = "${activeSheetName()}!1:1"
+        val range = "${sheetRef()}!1:1"
         val response = retry { sheets.spreadsheets().values().get(spreadsheetId, range).execute() }
         val map = mutableMapOf<String, Int>()
         val headers = response.getValues()?.firstOrNull() ?: return map
@@ -129,7 +129,7 @@ class GoogleApiClient(
     }
 
     fun readAllColumns(): List<List<Any>> {
-        val range = "${activeSheetName()}!A1:ZZ"
+        val range = "${sheetRef()}!A1:ZZ"
         val response = retry { sheets.spreadsheets().values().get(spreadsheetId, range).execute() }
         @Suppress("UNCHECKED_CAST")
         return (response.getValues() as? List<List<Any>>) ?: emptyList()
@@ -138,6 +138,7 @@ class GoogleApiClient(
     fun readCollectionRows(): List<GameItem> {
         val headerMap = readHeaderMap()
         val allRows   = readAllColumns()
+        val legacyShareUrlColumn = legacyColumn(headerMap, SyncConfig.COL_SHARE_URL)
 
         fun colVal(row: List<Any>, vararg names: String): String? {
             for (n in names) {
@@ -230,7 +231,7 @@ class GoogleApiClient(
                         }
                     ),
                     driveUrl = colVal(row, "shareurl", "share_url", "share url", "drive")
-                        ?: row.getOrNull(SyncConfig.COL_SHARE_URL)?.toString()?.trim()?.ifBlank { null },
+                        ?: legacyShareUrlColumn?.let { row.getOrNull(it)?.toString()?.trim()?.ifBlank { null } },
                     qrImageUrl = colVal(row, "qrimage", "qr_image", "qr image", "qr")
                 ),
                 sources = GameItem.Sources(
@@ -253,7 +254,8 @@ class GoogleApiClient(
             ?: headerMap["share_url"]
             ?: headerMap["share url"]
             ?: headerMap["drive"]
-            ?: SyncConfig.COL_SHARE_URL
+            ?: legacyColumn(headerMap, SyncConfig.COL_SHARE_URL)
+            ?: throw IllegalStateException("Add a 'drive' column to the sheet first.")
         return values.mapIndexedNotNull { i, row ->
             if (i <= SyncConfig.HEADER_ROW_INDEX) return@mapIndexedNotNull null
             val name = row.getOrNull(nameIndex)?.toString()?.trim() ?: ""
@@ -272,7 +274,7 @@ class GoogleApiClient(
             for (candidate in candidates) {
                 val colIdx = headerMap[candidate] ?: continue
                 if (isProtected(candidate) && hasValue(existingRow, colIdx)) break
-                updates.add(ValueRange().setRange("${activeSheetName()}!${colLetter(colIdx)}$sheetsRow").setValues(listOf(listOf(toSheetValue(candidate, value)))))
+                updates.add(ValueRange().setRange("${sheetRef()}!${colLetter(colIdx)}$sheetsRow").setValues(listOf(listOf(toSheetValue(candidate, value)))))
                 break
             }
         }
@@ -288,7 +290,7 @@ class GoogleApiClient(
             for (candidate in candidates) {
                 val colIdx = headerMap[candidate] ?: continue
                 if (isProtected(candidate) && hasValue(existingRow, colIdx)) break
-                updates.add(ValueRange().setRange("${activeSheetName()}!${colLetter(colIdx)}$sheetsRow").setValues(listOf(listOf(toSheetValue(candidate, value)))))
+                updates.add(ValueRange().setRange("${sheetRef()}!${colLetter(colIdx)}$sheetsRow").setValues(listOf(listOf(toSheetValue(candidate, value)))))
                 break
             }
         }
@@ -298,10 +300,14 @@ class GoogleApiClient(
     fun writeResultToRow(rowIndex: Int, shareUrl: String, qrFileUrl: String) {
         val sheetsRow = rowIndex + 1
         val headerMap = readHeaderMap()
-        val shareUrlColumn = headerMap["shareurl"] ?: headerMap["share_url"] ?: headerMap["share url"] ?: headerMap["drive"] ?: SyncConfig.COL_SHARE_URL
-        val qrImageColumn = headerMap["qrimage"] ?: headerMap["qr_image"] ?: headerMap["qr image"] ?: headerMap["qr"] ?: SyncConfig.COL_QR_IMAGE
-        batchWrite(listOf(ValueRange().setRange("${activeSheetName()}!${colLetter(shareUrlColumn)}$sheetsRow").setValues(listOf(listOf(shareUrl)))))
-        batchWriteUserEntered(listOf(ValueRange().setRange("${activeSheetName()}!${colLetter(qrImageColumn)}$sheetsRow").setValues(listOf(listOf("=IMAGE(\"$qrFileUrl\")")))))
+        val shareUrlColumn = headerMap["shareurl"] ?: headerMap["share_url"] ?: headerMap["share url"] ?: headerMap["drive"]
+            ?: legacyColumn(headerMap, SyncConfig.COL_SHARE_URL)
+            ?: throw IllegalStateException("Add a 'drive' column to the sheet first.")
+        val qrImageColumn = headerMap["qrimage"] ?: headerMap["qr_image"] ?: headerMap["qr image"] ?: headerMap["qr"]
+            ?: legacyColumn(headerMap, SyncConfig.COL_QR_IMAGE)
+            ?: throw IllegalStateException("Add a 'qr' column to the sheet first.")
+        batchWrite(listOf(ValueRange().setRange("${sheetRef()}!${colLetter(shareUrlColumn)}$sheetsRow").setValues(listOf(listOf(shareUrl)))))
+        batchWriteUserEntered(listOf(ValueRange().setRange("${sheetRef()}!${colLetter(qrImageColumn)}$sheetsRow").setValues(listOf(listOf("=IMAGE(\"$qrFileUrl\")")))))
     }
 
     fun writeSleevesJsonByObjectId(games: List<GameItem>): Int {
@@ -329,7 +335,7 @@ class GoogleApiClient(
             if (existingJson == json) return@forEach
             val sheetsRow = rowIndex + 1
             updates += ValueRange()
-                .setRange("${activeSheetName()}!${colLetter(sleevesCol)}$sheetsRow")
+                .setRange("${sheetRef()}!${colLetter(sleevesCol)}$sheetsRow")
                 .setValues(listOf(listOf(json)))
         }
 
@@ -360,7 +366,7 @@ class GoogleApiClient(
         batchWrite(
             listOf(
                 ValueRange()
-                    .setRange("${activeSheetName()}!${colLetter(valueCol)}$sheetsRow")
+                    .setRange("${sheetRef()}!${colLetter(valueCol)}$sheetsRow")
                     .setValues(listOf(listOf(value)))
             )
         )
@@ -446,6 +452,17 @@ class GoogleApiClient(
     }
 
     private fun activeSheetName(): String = resolvedSheetTabName
+
+    /** The tab as it goes into a range: quoted, so names like "2024", "Q4" or "Martin's games" work. */
+    private fun sheetRef(): String = "'" + activeSheetName().replace("'", "''") + "'"
+
+    /**
+     * Old sheets kept the Drive link and QR image in fixed columns without a header. That position is
+     * only used while no other header has taken it: in the current layout those columns hold other
+     * data, and writing there would overwrite it.
+     */
+    private fun legacyColumn(headerMap: Map<String, Int>, index: Int): Int? =
+        index.takeIf { it !in headerMap.values }
 
     private fun batchWrite(updates: List<ValueRange>) {
         if (updates.isEmpty()) return

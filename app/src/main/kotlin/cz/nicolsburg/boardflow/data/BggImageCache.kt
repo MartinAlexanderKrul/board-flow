@@ -70,9 +70,10 @@ object BggImageCache {
             return file
         }
         return try {
-            val response = http.newCall(Request.Builder().url(url).build()).execute()
-            if (response.code != 200) return null
-            val bytes = response.body?.bytes() ?: return null
+            val bytes = http.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                if (response.code != 200) return null
+                response.body?.bytes()
+            } ?: return null
             file.writeBytes(bytes)
             file
         } catch (_: Exception) { null }

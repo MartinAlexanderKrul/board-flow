@@ -168,14 +168,14 @@ open class SessionGlanceWidget : GlanceAppWidget() {
         ) {
             Box(
                 modifier = GlanceModifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .background(ImageProvider(R.drawable.widget_background))
                     .clickable(scanAction),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
                     provider           = ImageProvider(R.drawable.ic_widget_camera),
-                    contentDescription = null,
+                    contentDescription = "Scan scores",
                     modifier           = GlanceModifier.size(24.dp),
                     contentScale       = ContentScale.Fit,
                 )
@@ -490,17 +490,34 @@ class SessionWidget : GlanceAppWidgetReceiver() {
         }
     }
 
+    /** The last widget of this kind is gone: stop the alarm that kept waking the app for it. */
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        (context.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(refreshIntent(context))
+    }
+
+    private fun refreshIntent(context: Context): PendingIntent = PendingIntent.getBroadcast(
+        context, 2,
+        Intent(context, SessionWidget::class.java).apply { action = SessionGlanceWidget.ACTION_ROTATE },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
     private fun scheduleRefresh(context: Context) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         am.setInexactRepeating(
             AlarmManager.ELAPSED_REALTIME,
             SystemClock.elapsedRealtime() + SessionGlanceWidget.INTERVAL_MS,
             SessionGlanceWidget.INTERVAL_MS,
-            PendingIntent.getBroadcast(
-                context, 2,
-                Intent(context, SessionWidget::class.java).apply { action = SessionGlanceWidget.ACTION_ROTATE },
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            ),
+            refreshIntent(context),
         )
+    }
+}
+
+/** Redraws every BoardFlow widget; called after plays change so they do not wait for their timer. */
+object BoardFlowWidgets {
+    suspend fun refreshAll(context: Context) {
+        runCatching { SessionGlanceWidget().updateAll(context) }
+        runCatching { DailyInsightGlanceWidget().updateAll(context) }
+        runCatching { StatsGlanceWidget().updateAll(context) }
     }
 }

@@ -96,17 +96,25 @@ class DailyInsightWidget : GlanceAppWidgetReceiver() {
         }
     }
 
+    /** The last widget of this kind is gone: stop the alarm that kept waking the app for it. */
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        (context.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(rotationIntent(context))
+    }
+
+    private fun rotationIntent(context: Context): PendingIntent = PendingIntent.getBroadcast(
+        context, 3,
+        Intent(context, DailyInsightWidget::class.java).apply { action = ACTION_ROTATE },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
     private fun scheduleRotation(context: Context) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         am.setInexactRepeating(
             AlarmManager.ELAPSED_REALTIME,
             SystemClock.elapsedRealtime() + SessionGlanceWidget.INTERVAL_MS,
             SessionGlanceWidget.INTERVAL_MS,
-            PendingIntent.getBroadcast(
-                context, 3,
-                Intent(context, DailyInsightWidget::class.java).apply { action = ACTION_ROTATE },
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            ),
+            rotationIntent(context),
         )
     }
 

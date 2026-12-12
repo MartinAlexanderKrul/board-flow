@@ -38,7 +38,7 @@ Either way `app/release.jks` is your **upload key**. Keep it and its passwords b
 - **Content rating:** fill in the questionnaire. No violence, no gambling with real money, no user-to-user chat: expect a rating of Everyone / PEGI 3.
 - **Target audience:** 18+ or 13+. Not directed at children.
 - **News app:** No. **Health apps:** No. **Government app:** No. **Financial features:** None.
-- **Photo and video permissions:** the app uses `READ_MEDIA_IMAGES` for picking score sheet photos. Play may ask you to justify this, or to switch to the Android photo picker. If it does, tell me and I'll change the app to use the photo picker (no permission needed).
+- **Photo and video permissions:** none. Score sheet photos are picked through the system file picker, which needs no permission; the app no longer declares `READ_MEDIA_IMAGES` (it was declared but never requested), so this declaration does not apply.
 
 ## 5b. Google sign-in on a public app (you, in Google Cloud Console)
 

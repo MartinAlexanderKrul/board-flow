@@ -238,6 +238,14 @@ fun BoardFlowApp(
         }
     }
 
+    val pendingDeepLink by appViewModel.pendingDeepLink.collectAsState()
+    LaunchedEffect(pendingDeepLink) {
+        val uri = pendingDeepLink ?: return@LaunchedEffect
+        appViewModel.consumeDeepLink()
+        // Opens the import screen on top of what is open; a link that matches no screen is ignored.
+        runCatching { navController.navigate(uri) }
+    }
+
     LaunchedEffect(pendingWidgetQuickScan) {
         if (pendingWidgetQuickScan) {
             appViewModel.consumeWidgetQuickScan()
@@ -384,6 +392,8 @@ fun BoardFlowApp(
     fun leaveScan() {
         if (navController.currentDestination?.route?.startsWith("scan/") != true) return
         if (scanOpenedFromForm()) {
+            // Back to the form as it was; a scan still being read must not change it afterwards.
+            appViewModel.cancelScan()
             navController.popBackStack()
             return
         }
@@ -607,8 +617,10 @@ fun BoardFlowApp(
                         navController.navigate(AppRoutes.LOG_PLAY)
                     },
                     onScanQuick = {
-                        // Starting a fresh scan exits any in-progress correction flow.
+                        // Starting a fresh scan exits any in-progress correction flow and drops the scan
+                        // it kept, or the scanner would forward straight to the form with the old result.
                         appViewModel.exitQuickScanCorrectionMode()
+                        appViewModel.prepareScanFromLogPlay()
                         val game = appViewModel.selectedGame
                         navController.navigate(AppRoutes.scan(game?.id ?: 0, game?.name ?: ""))
                     },

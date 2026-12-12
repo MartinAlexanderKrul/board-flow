@@ -62,7 +62,8 @@ class BggPlayPostWorker(context: Context, params: WorkerParameters) : CoroutineW
             val usernameMap = buildUsernameMap(players, roster)
             repository.logPlay(
                 gameId = play.gameId,
-                date = LocalDate.parse(play.date),
+                // A play imported with a date that is not a date is skipped, not a crash that blocks the rest.
+                date = runCatching { LocalDate.parse(play.date) }.getOrNull() ?: return null,
                 players = players,
                 playerBggUsernames = usernameMap,
                 durationMinutes = play.durationMinutes,

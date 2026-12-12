@@ -56,7 +56,9 @@ class StatsGlanceWidget : SessionGlanceWidget() {
             val urgentChallenge = challenges
                 .filter { it.status == ChallengeStatus.ACTIVE }
                 .mapNotNull { c ->
-                    val progress = computeProgress(c, plays)
+                    // Streak and unplayed-shelf challenges are not worked out here; leave them off
+                    // the widget rather than show "0 / N".
+                    val progress = computeProgress(c, plays) ?: return@mapNotNull null
                     if (progress >= c.targetCount) null else c to progress
                 }
                 .minByOrNull { (c, _) ->
@@ -117,7 +119,7 @@ class StatsGlanceWidget : SessionGlanceWidget() {
         }
     }
 
-    private fun computeProgress(challenge: Challenge, plays: List<LoggedPlay>): Int {
+    private fun computeProgress(challenge: Challenge, plays: List<LoggedPlay>): Int? {
         val filtered = plays.filter { play ->
             (challenge.startDate == null || play.date >= challenge.startDate) &&
                     (challenge.endDate == null || play.date <= challenge.endDate)
@@ -134,7 +136,7 @@ class StatsGlanceWidget : SessionGlanceWidget() {
                     val playNames = play.players.map { it.name.trim().lowercase() }.toSet()
                     challenge.playerNames.all { it.trim().lowercase() in playNames }
                 }
-            else -> 0
+            else -> null
         }
     }
 }
@@ -152,17 +154,25 @@ class StatsWidget : GlanceAppWidgetReceiver() {
         }
     }
 
+    /** The last widget of this kind is gone: stop the alarm that kept waking the app for it. */
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        (context.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(refreshIntent(context))
+    }
+
+    private fun refreshIntent(context: Context): PendingIntent = PendingIntent.getBroadcast(
+        context, 4,
+        Intent(context, StatsWidget::class.java).apply { action = ACTION_REFRESH },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
     private fun scheduleRefresh(context: Context) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         am.setInexactRepeating(
             AlarmManager.ELAPSED_REALTIME,
             SystemClock.elapsedRealtime() + SessionGlanceWidget.INTERVAL_MS,
             SessionGlanceWidget.INTERVAL_MS,
-            PendingIntent.getBroadcast(
-                context, 4,
-                Intent(context, StatsWidget::class.java).apply { action = ACTION_REFRESH },
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            ),
+            refreshIntent(context),
         )
     }
 

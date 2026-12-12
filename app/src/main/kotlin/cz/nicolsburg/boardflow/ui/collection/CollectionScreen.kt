@@ -68,6 +68,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -198,14 +199,15 @@ fun CollectionScreen(
     }
 
     val messenger = LocalBoardFlowMessenger.current
-    var searchQuery by remember { mutableStateOf("") }
-    var sortMode by remember { mutableStateOf(SortMode.RATING) }
-    var tabMode by remember { mutableStateOf(TabMode.SHELF) }
-    var filterOwnership by remember { mutableStateOf(OwnershipFilter.OWNED) }
-    var filterPlayStatus by remember { mutableStateOf(PlayStatusFilter.ANY) }
-    var filterPlayers by remember { mutableStateOf<Int?>(null) }
-    var filterBestFor by remember { mutableStateOf<Int?>(null) }
-    var filterRecommendedFor by remember { mutableStateOf<Int?>(null) }
+    // Saved, so the search, sort and filters survive a rotation and a trip to another tab.
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var sortMode by rememberSaveable { mutableStateOf(SortMode.RATING) }
+    var tabMode by rememberSaveable { mutableStateOf(TabMode.SHELF) }
+    var filterOwnership by rememberSaveable { mutableStateOf(OwnershipFilter.OWNED) }
+    var filterPlayStatus by rememberSaveable { mutableStateOf(PlayStatusFilter.ANY) }
+    var filterPlayers by rememberSaveable { mutableStateOf<Int?>(null) }
+    var filterBestFor by rememberSaveable { mutableStateOf<Int?>(null) }
+    var filterRecommendedFor by rememberSaveable { mutableStateOf<Int?>(null) }
     var sleevesHighlightGroup by remember { mutableStateOf<String?>(null) }
     var sleevesReturnGame by remember { mutableStateOf<GameItem?>(null) }
     var sleevesReturnTab by remember { mutableStateOf(TabMode.SHELF) }
@@ -247,8 +249,16 @@ fun CollectionScreen(
         syncViewModel.loadCachedCollection()
     }
 
-    LaunchedEffect(searchQuery, sortMode, tabMode, filterOwnership, filterPlayStatus, filterPlayers, filterBestFor, filterRecommendedFor) {
-        listState.scrollToItem(0)
+    // A changed search, sort or filter starts the list at the top. Not when the screen comes back
+    // with the same ones, where the list keeps the place it was left at.
+    val listQuery = listOf(searchQuery, sortMode, tabMode, filterOwnership, filterPlayStatus, filterPlayers, filterBestFor, filterRecommendedFor)
+        .joinToString("|")
+    var shownListQuery by rememberSaveable { mutableStateOf(listQuery) }
+    LaunchedEffect(listQuery) {
+        if (shownListQuery != listQuery) {
+            shownListQuery = listQuery
+            listState.scrollToItem(0)
+        }
     }
 
     LaunchedEffect(tabMode) {
@@ -256,9 +266,6 @@ fun CollectionScreen(
     }
 
     val playedGameIds = remember(historyPlays) { historyPlays.map { it.gameId }.toSet() }
-    val historyPlayCounts = remember(historyPlays) {
-        historyPlays.groupBy { it.gameId }.mapValues { (_, plays) -> plays.sumOf { it.quantity.coerceAtLeast(1) } }
-    }
 
     val filteredGames = remember(allGames, searchQuery, sortMode, tabMode, filterOwnership, filterPlayStatus, filterPlayers, filterBestFor, filterRecommendedFor, playedGameIds) {
         var result = allGames

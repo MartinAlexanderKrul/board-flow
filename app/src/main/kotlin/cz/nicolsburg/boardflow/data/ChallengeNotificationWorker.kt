@@ -49,7 +49,8 @@ class ChallengeNotificationWorker(
                 val beforeEnd = challenge.endDate == null || play.date <= challenge.endDate
                 afterStart && beforeEnd
             }
-            val current = computeProgress(challenge, filteredPlays)
+            // Progress that needs the collection is not worked out here; no notification is better than a wrong one.
+            val current = computeProgress(challenge, filteredPlays) ?: return@forEach
 
             // Deadline in 3 days
             challenge.endDate?.let { endStr ->
@@ -102,7 +103,7 @@ class ChallengeNotificationWorker(
         return Result.success()
     }
 
-    private fun computeProgress(challenge: cz.nicolsburg.boardflow.model.Challenge, plays: List<LoggedPlay>): Int =
+    private fun computeProgress(challenge: cz.nicolsburg.boardflow.model.Challenge, plays: List<LoggedPlay>): Int? =
         when (challenge.type) {
             ChallengeType.PLAY_N_TIMES ->
                 plays.sumOf { it.quantity.coerceAtLeast(1) }
@@ -120,7 +121,7 @@ class ChallengeNotificationWorker(
             ChallengeType.PLAYER_WIN_STREAK ->
                 plays.bestWinStreak(challenge.playerNames.map { it.trim().lowercase() }.toSet())
             ChallengeType.PLAY_N_UNPLAYED ->
-                Int.MAX_VALUE // needs full collection data; skip completion notification
+                null // needs full collection data
         }
 
     private fun List<LoggedPlay>.bestPlayStreak(period: String): Int {
@@ -203,9 +204,8 @@ class ChallengeNotificationWorker(
     }
 
     private fun notify(id: Int, title: String, text: String) {
-        val intent = Intent(applicationContext, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-        }
+        // Brings the open app forward as it is: clearing the task would throw away a half-filled play.
+        val intent = BackgroundNotifications.openApp(applicationContext)
         val pendingIntent = PendingIntent.getActivity(
             applicationContext, id, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -218,6 +218,11 @@ class ChallengeNotificationWorker(
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .build()
-        NotificationManagerCompat.from(applicationContext).notify(id, notification)
+        if (!BackgroundNotifications.canNotify(applicationContext)) return
+        try {
+            NotificationManagerCompat.from(applicationContext).notify(id, notification)
+        } catch (_: SecurityException) {
+            // The permission was taken away between the check and the post.
+        }
     }
 }

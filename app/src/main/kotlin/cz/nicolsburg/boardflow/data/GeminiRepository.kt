@@ -2,8 +2,11 @@ package cz.nicolsburg.boardflow.data
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.util.Base64
 import android.util.Log
+import cz.nicolsburg.boardflow.BuildConfig
 import cz.nicolsburg.boardflow.model.ExtractedPlay
 import cz.nicolsburg.boardflow.model.PlayerResult
 import kotlinx.coroutines.Dispatchers
@@ -252,13 +255,40 @@ class GeminiRepository {
         while (options.outWidth / sampleSize > maxDimension || options.outHeight / sampleSize > maxDimension) {
             sampleSize *= 2
         }
-        val bitmap = BitmapFactory.decodeFile(
+        val decoded = BitmapFactory.decodeFile(
             file.absolutePath,
             BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        )
+        ) ?: throw IllegalStateException("This image could not be opened. Try another photo.")
+        val bitmap = uprightBitmap(decoded, file)
         val output = ByteArrayOutputStream()
         bitmap.compress(Bitmap.CompressFormat.JPEG, 75, output)
+        bitmap.recycle()
         return Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+    }
+
+    /**
+     * Cameras store a portrait photo as a landscape image plus an EXIF rotation, which the decoder
+     * ignores and the re-encoded JPEG loses. Turn the pixels so the model sees the sheet upright.
+     */
+    private fun uprightBitmap(bitmap: Bitmap, file: File): Bitmap {
+        val orientation = runCatching {
+            ExifInterface(file.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.postRotate(90f); matrix.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.postRotate(270f); matrix.postScale(-1f, 1f) }
+            else -> return bitmap
+        }
+        val turned = runCatching { Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true) }
+            .getOrNull() ?: return bitmap
+        if (turned !== bitmap) bitmap.recycle()
+        return turned
     }
 
     private fun buildRequestJson(base64Image: String): String {
@@ -331,7 +361,9 @@ class GeminiRepository {
                 val p = playersArray.getJSONObject(i)
                 PlayerResult(
                     name = p.getString("name"),
-                    score = p.getString("score"),
+                    // A score the model could not read comes as null or is left out; that is an empty
+                    // score to fill in, not a broken answer worth another round of requests.
+                    score = if (p.isNull("score")) "" else p.optString("score", ""),
                     isWinner = p.optBoolean("isWinner", false)
                 )
             }
@@ -387,7 +419,9 @@ class GeminiRepository {
         return players
     }
 
+    // Requests and answers can hold player names and scores: debug builds only.
     private fun logGemini(message: String) {
+        if (!BuildConfig.DEBUG) return
         val full = "GEMINI $message"
         if (full.length <= 3800) {
             Log.d(TAG, full)

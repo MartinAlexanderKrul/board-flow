@@ -35,6 +35,18 @@ class ContributionPayloadTest {
     }
 
     @Test
+    fun theNameOfThePickedRulebookFileIsNotShared() {
+        // An AI draft records the PDF's file name as its source; that name is the user's own.
+        val sheet = ScoreSheets.byId("wingspan")!!.copy(sources = listOf("Wingspan - Jana Novak scan.pdf"))
+        assertFalse(ContributionPayload.scoreSheet(sheet, "6.7.0").toString().contains("Novak"))
+
+        val dir = listOf(File("../setup-guides"), File("setup-guides")).first { it.isDirectory }
+        val guide = SetupGuideJson.parse(File(dir, "191710.json").readText())
+        val mine = guide.copy(provenance = guide.provenance.copy(sources = listOf("Catan - Jana Novak scan.pdf")))
+        assertFalse(ContributionPayload.setupGuide(mine, "6.7.0").toString().contains("Novak"))
+    }
+
+    @Test
     fun theFingerprintFollowsTheContentOnly() {
         val sheet = ScoreSheets.byId("wingspan")!!
         val a = ContributionPayload.scoreSheet(sheet, "6.7.0")
