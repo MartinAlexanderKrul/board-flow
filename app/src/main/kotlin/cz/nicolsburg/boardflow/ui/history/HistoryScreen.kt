@@ -300,7 +300,12 @@ fun HistoryScreen(
 
     // Pulling to refresh is an explicit request, so it refreshes without asking again.
     fun triggerBggPlaysRefresh() {
-        viewModel.fetchBggPlays()
+        viewModel.fetchBggPlays(onFailed = {
+            // With an empty list the tab itself shows the error.
+            if (viewModel.historyPlays.value.isNotEmpty()) {
+                messenger.show("Couldn't refresh plays from BGG. Check your connection and BGG account.")
+            }
+        })
     }
     val syncingUnpostedPlays by viewModel.syncingUnpostedPlays.collectAsState()
     val pendingHistoryNavigation by viewModel.pendingHistoryNavigation.collectAsState()

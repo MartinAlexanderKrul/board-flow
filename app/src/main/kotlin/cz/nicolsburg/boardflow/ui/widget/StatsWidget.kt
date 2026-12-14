@@ -9,7 +9,6 @@ import android.content.Intent
 import android.os.SystemClock
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
-import androidx.glance.appwidget.updateAll
 import cz.nicolsburg.boardflow.data.CanonicalCollectionStore
 import cz.nicolsburg.boardflow.model.Challenge
 import cz.nicolsburg.boardflow.model.ChallengeStatus
@@ -148,7 +147,7 @@ class StatsWidget : GlanceAppWidgetReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         when (intent.action) {
-            ACTION_REFRESH -> MainScope().launch { StatsGlanceWidget().updateAll(context) }
+            ACTION_REFRESH -> MainScope().launch { BoardFlowWidgets.refresh(context, StatsGlanceWidget()) }
             AppWidgetManager.ACTION_APPWIDGET_UPDATE,
             AppWidgetManager.ACTION_APPWIDGET_ENABLED -> scheduleRefresh(context)
         }

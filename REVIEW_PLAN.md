@@ -9,8 +9,8 @@ findings, the fix batches, what was verified and what is left. Statuses are upda
 - Five code reviews by area (persistence and plays, BoardGameGeek, scan / Gemini / security,
   Google Sheets / CSV / sync, Android platform / Compose / widgets), then every finding that is acted
   on here was re-read in the code before it was changed.
-- No device or emulator is available in this environment (`adb` is not installed), so nothing was run
-  on Android. UI conclusions are from code only and are marked unverified where it matters.
+- The review itself was done from code only. The app was run on an emulator afterwards; see
+  "Emulator run" at the end.
 
 ## Project map (verified against the code)
 
@@ -31,7 +31,7 @@ findings, the fix batches, what was verified and what is left. Statuses are upda
 4. **Constraints.** Keep the visual design, small structural fixes, business logic out of composables,
    Room stays the single source of truth, no wider Drive scope, plain ASCII in strings.
 5. **What can be checked here.** `:app:compileDebugKotlin`, `:app:testDebugUnitTest` (JVM tests of pure
-   code), `:app:lintDebug`, `:app:assembleDebug`. Not available: device runs, BGG / Google / Gemini
+   code), `:app:lintDebug`, `:app:assembleDebug`. An emulator (used only after the fixes). Not available: BGG / Google / Gemini
    accounts, instrumented tests (the project has none).
 
 ## Baseline (before any change)
@@ -66,7 +66,7 @@ Status column: see "Final status" at the end for the meaning of each value.
 
 | ID | Finding and evidence | User impact | Sev | Conf | Files | Fix | Eff | Verification | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| P1 | `refreshBggPlayCache` returns `Result` but called `getOrThrow()` on login and fetch; `AppViewModel.fetchBggPlays` launches it with no try/catch | Pull to refresh in the Journal while offline or with a wrong password crashes the app | H | C | `data/BggPlaySync.kt`, `AppViewModel.fetchBggPlays` | Return failures as `Result` | S | compile, code read | Implemented; runtime verification blocked |
+| P1 | `refreshBggPlayCache` returns `Result` but called `getOrThrow()` on login and fetch; `AppViewModel.fetchBggPlays` launches it with no try/catch | Pull to refresh in the Journal while offline or with a wrong password crashes the app | H | C | `data/BggPlaySync.kt`, `AppViewModel.fetchBggPlays` | Return failures as `Result` | S | compile, code read | Fixed and verified (emulator) |
 | P2 | `BggRepository.getPlays` returned the pages fetched so far as success when page 2+ failed; callers replace the cache and `pruneLocalPlaysDeletedOnBgg` deletes local plays missing from it | One 429 on a later page silently drops older plays from the Journal and deletes their local copies (session grouping lost for good) | H | C | `data/BggRepository.kt`, `AppViewModel.kt` | Fail the fetch on any failed page, retry 429 / 5xx with a pause | S | compile, code read | Implemented; runtime verification blocked |
 | P3 | A refresh that overlaps a background post replaces the cache without the new play and the prune deletes its local row | A play just posted can vanish until the next refresh and lose its session data | M | C | `AppViewModel.fetchBggPlays`, `pruneLocalPlaysDeletedOnBgg` | Prune only plays that were already posted locally before the fetch started | S | unit test of the prune rule | Fixed and verified |
 | P4 | `reconcilePendingLocalPlays` / `mergeHistorySources` match an unposted play to any posted play with the same correlation key, with no one-to-one rule | A second identical play of the same game on one day, logged offline, is hidden, marked posted and never reaches BGG | H | C | `AppViewModel.kt` | Match one-to-one: a posted play can absorb one local play only | M | unit tests | Fixed and verified (see limit L1) |
@@ -74,7 +74,7 @@ Status column: see "Final status" at the end for the meaning of each value.
 | P6 | `importData` parses inside `viewModelScope.launch` with no catch; settings are applied before plays are parsed; missing sections come back as empty lists and replace existing data | Picking a wrong file crashes the app; a slightly damaged backup overwrites credentials then crashes; a partial backup wipes plays and the collection | H | C | `AppViewModel.importData`, `data/BackupSerializer.kt`, `SecurePreferences.importAll`, `ui/settings/SettingsScreen.kt` | Parse everything first, apply only on success, skip sections the backup does not have, report failure in the UI | M | unit tests on the parser, compile | Fixed and verified |
 | P7 | `LocalDate.parse(play.date)` outside any catch in `postLocalPlay` and `BggPlayPostWorker`; imported plays (QR, backup) accept any date string | One imported play with a bad date crashes Post and blocks the background outbox | M | C | `AppViewModel.kt`, `data/BggPlayPostWorker.kt`, share serializers | Validate dates on import; treat a bad date as a failed post for that play | S | unit tests of decode, compile | Fixed and verified |
 | P8 | Backup does not contain session titles, sleeve inventory and four preferences | Restoring a backup loses them | M | C | `AppViewModel.exportData`, `BackupSerializer` | See deferred D4 (prefs added; tables need a format bump) | M | - | Partly fixed (two preferences added); rest deferred, D4 |
-| P9 | `exportData` runs ten `runBlocking` Room reads plus the file write on the main thread | Export can freeze the UI on a large library | M | C | `AppViewModel.exportData`, `SettingsScreen` | Run on IO, report through a callback | S | compile | Implemented; runtime verification blocked |
+| P9 | `exportData` runs ten `runBlocking` Room reads plus the file write on the main thread | Export can freeze the UI on a large library | M | C | `AppViewModel.exportData`, `SettingsScreen` | Run on IO, report through a callback | S | compile | Fixed and verified (emulator) |
 
 ### BoardGameGeek
 
@@ -96,7 +96,7 @@ Status column: see "Final status" at the end for the meaning of each value.
 | S2 | CSV import never checks the file for an `objectid` column; a semicolon file, an `.xlsx`, or a BOM before `objectid` make every id blank, and each line inserts an empty sheet row | The sheet fills with blank rows and the log says "N new" | H | C | `data/CsvParser.kt`, `SyncViewModel.syncCsv` | Strip BOM, detect delimiter, stop before writing when there is no id column, skip rows with no id | S | unit tests | Fixed and verified |
 | S3 | `CsvParser` split the file by line before parsing quotes | A comment with a line break in BGG's export becomes a junk row | M | C | `data/CsvParser.kt` | Parse the whole text with one state machine | S | unit tests | Fixed and verified |
 | S4 | `connectExistingSpreadsheet` builds the client with the default tab name `GAMES` before it knows the sheet's first tab | Connecting any sheet whose tab is not called GAMES fails, including the sheet the app itself creates ("Collection") on a new phone | H | C (API answer S) | `SyncViewModel.connectExistingSpreadsheet`, `data/GoogleApiClient.kt` | Read the details first and use the first tab; quote tab names in ranges | S | code read, compile | Implemented; runtime verification blocked |
-| S5 | A failed BGG or Sheets fetch during refresh is logged as INFO when a cache exists, then "Done"; `lastSyncedAt` is stamped at the start of every action | A refresh that fetched nothing shows a green "Done" and "finished"; the next automatic refresh is skipped for 4 hours | M | C | `SyncViewModel.kt` | Log the fallbacks as errors; stamp `lastSyncedAt` only after a refresh without errors | S | code read, compile | Implemented; runtime verification blocked |
+| S5 | A failed BGG or Sheets fetch during refresh is logged as INFO when a cache exists, then "Done"; `lastSyncedAt` is stamped at the start of every action | A refresh that fetched nothing shows a green "Done" and "finished"; the next automatic refresh is skipped for 4 hours | M | C | `SyncViewModel.kt` | Log the fallbacks as errors; stamp `lastSyncedAt` only after a refresh without errors | S | code read, compile | Fixed and verified (emulator) |
 | S6 | `SyncConfig.COL_SHARE_URL = 24` / `COL_QR_IMAGE = 25` are used when the sheet has no `drive` / `qr` header; in the default layout those indexes are `sleeves` and `drive` | "Create Drive folders" on a sheet without those headers overwrites columns Y and Z of every row | M | C | `SyncConfig.kt`, `data/GoogleApiClient.kt` | No index fallback: stop with a message when the headers are missing | S | code read, compile | Implemented; runtime verification blocked |
 | S7 | `entry()` does read-modify-write on the log from several threads; `suppressLog` is one global flag | Lost log lines; a user action started during the silent startup refresh logs nothing | L | C | `SyncViewModel.kt` | Atomic update now; the global flag is deferred D5 | S | compile | Implemented (atomic log); global flag deferred, D5 |
 | S8 | No `UserRecoverableAuthIOException` handling; only 429 is retried; `Thread.sleep` backoff ignores Stop | Revoked consent shows a raw error with no way to re-grant | M | C | `data/GoogleApiClient.kt` | Deferred D2 (needs a device and a Google account to test) | M | - | Deferred, D2 |
@@ -106,15 +106,15 @@ Status column: see "Final status" at the end for the meaning of each value.
 
 | ID | Finding and evidence | User impact | Sev | Conf | Files | Fix | Eff | Verification | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| A1 | `MainActivity.onCreate` handles the launch intent on every recreation | After a widget cold start, rotating the phone on a half-filled Log Play form wipes the form and reopens the scanner | H | C | `MainActivity.kt` | Handle the launch intent only when `savedInstanceState == null` | S | code read, compile | Implemented; runtime verification blocked |
-| A2 | `ChallengeNotificationWorker.computeProgress` returns `Int.MAX_VALUE` for "Play unplayed owned games" | A false "Challenge complete!" notification the day after creating one | H | C | `data/ChallengeNotificationWorker.kt` | Skip this type in the worker | S | code read, compile | Implemented; runtime verification blocked |
+| A1 | `MainActivity.onCreate` handles the launch intent on every recreation | After a widget cold start, rotating the phone on a half-filled Log Play form wipes the form and reopens the scanner | H | C | `MainActivity.kt` | Handle the launch intent only when `savedInstanceState == null` | S | code read, compile | Fixed and verified (emulator) |
+| A2 | `ChallengeNotificationWorker.computeProgress` returns `Int.MAX_VALUE` for "Play unplayed owned games" | A false "Challenge complete!" notification the day after creating one | H | C | `data/ChallengeNotificationWorker.kt` | Skip this type in the worker | S | code read, compile | Fixed and verified (emulator) |
 | A3 | The search-field camera does not clear a held scan result; `ScanScreen` forwards to Log Play as soon as `extractedPlay` is non-null | After "Choose another game" the camera button bounces straight back to the old form | M | C | `ui/app/AppShell.kt` | Clear the held scan before opening the scanner | S | code read, compile | Implemented; runtime verification blocked |
-| A4 | `onNewIntent` ignores `ACTION_VIEW`; nothing calls `handleDeepLink` | A play-import link or QR opened while the app is running does nothing | M | C (launch flags S) | `MainActivity.kt`, `AppShell.kt`, `AppViewModel.kt` | Forward the intent to the NavController | S | code read, compile | Implemented; runtime verification blocked |
+| A4 | `onNewIntent` ignores `ACTION_VIEW`; nothing calls `handleDeepLink` | A play-import link or QR opened while the app is running does nothing | M | C (launch flags S) | `MainActivity.kt`, `AppShell.kt`, `AppViewModel.kt` | Forward the intent to the NavController | S | code read, compile | Fixed and verified (emulator) |
 | A5 | Draft workers delete the staged rulebook in `finally`, also when the work is stopped and will be re-run | A draft interrupted by a network drop fails silently on retry | M | C | `GuideDraftWorker.kt`, `ScoreSheetDraftWorker.kt` | Keep the file when the worker is cancelled | S | code read, compile | Implemented; runtime verification blocked |
-| A6 | Widgets are only refreshed by their own 5-minute alarms, which are never cancelled; no `onDisabled` | Widgets show old data after logging a play; alarms keep waking the app after the last widget is removed | M | C | `ui/widget/*.kt`, `AppViewModel.kt`, workers | Refresh widgets after play changes; cancel the alarm in `onDisabled` | M | code read, compile | Implemented; runtime verification blocked |
-| A7 | Collection filters, sort and search are plain `remember`; a scroll-to-top effect runs on first composition | Filters reset on rotation and on tab switch; saved scroll position is thrown away | M | C | `ui/collection/CollectionScreen.kt` | `rememberSaveable`, skip the first run of the effect | S | compile | Implemented; runtime verification blocked |
+| A6 | Widgets are only refreshed by their own 5-minute alarms, which are never cancelled; no `onDisabled` | Widgets show old data after logging a play; alarms keep waking the app after the last widget is removed | M | C | `ui/widget/*.kt`, `AppViewModel.kt`, workers | Refresh widgets after play changes; cancel the alarm in `onDisabled` | M | code read, compile | Fixed and verified (emulator) |
+| A7 | Collection filters, sort and search are plain `remember`; a scroll-to-top effect runs on first composition | Filters reset on rotation and on tab switch; saved scroll position is thrown away | M | C | `ui/collection/CollectionScreen.kt` | `rememberSaveable`, skip the first run of the effect | S | compile | Fixed and verified (emulator) |
 | A8 | Progress notifications share one `PendingIntent` request code | With two drafts running, tapping one opens the other game | L | C | `data/BackgroundNotifications.kt` | Per-notification request code | S | compile | Implemented; runtime verification blocked |
-| A9 | Challenge notification intent uses `CLEAR_TASK` | Tapping it destroys a half-filled form | L | C | `data/ChallengeNotificationWorker.kt` | Use the shared open-app intent | S | compile | Implemented; runtime verification blocked |
+| A9 | Challenge notification intent uses `CLEAR_TASK` | Tapping it destroys a half-filled form | L | C | `data/ChallengeNotificationWorker.kt` | Use the shared open-app intent | S | compile | Fixed and verified (emulator) |
 | A10 | 1x1 widget: scan button has no label and is 44dp | Screen reader reads nothing | L | C (TalkBack unverified) | `ui/widget/SessionsWidget.kt` | Label, 48dp | S | compile | Implemented; runtime verification blocked |
 | A11 | Lint errors: `notify` without a permission check lint can see | Lint fails, hiding new problems | L | C | `BackgroundNotifications.kt`, `ChallengeNotificationWorker.kt` | Explicit check / catch `SecurityException` | S | `:app:lintDebug` | Fixed and verified (lint passes) |
 | A12 | `StatsWidget` shows "0 / N" for streak and unplayed challenges | Wrong progress on the widget | L | C | `ui/widget/StatsWidget.kt` | Leave those types out of the widget | S | compile | Implemented; runtime verification blocked |
@@ -123,7 +123,7 @@ Status column: see "Final status" at the end for the meaning of each value.
 
 | ID | Finding and evidence | User impact | Sev | Conf | Files | Fix | Eff | Verification | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| G1 | `extractScores` keeps no `Job`; leaving the scan does not cancel it | A scan the user walked away from lands later in another game's form and can switch the game | M | C | `AppViewModel.kt` | Track and cancel the scan job; ignore a result from a cancelled scan | S | code read, compile | Implemented; runtime verification blocked |
+| G1 | `extractScores` keeps no `Job`; leaving the scan does not cancel it | A scan the user walked away from lands later in another game's form and can switch the game | M | C | `AppViewModel.kt` | Track and cancel the scan job; ignore a result from a cancelled scan | S | code read, compile | Fixed and verified (emulator) |
 | G2 | `SecurePreferences` creates `EncryptedSharedPreferences` in its constructor with no failure handling; no `dataExtractionRules` | If the keystore key is lost (device transfer, OEM bug) the app and its workers crash on every start | H | C code, S trigger | `data/SecurePreferences.kt`, manifest | Recreate the file on failure; exclude it from backup and transfer | S | compile, lint | Implemented; runtime verification blocked |
 | G3 | The image sent to Gemini ignores EXIF orientation | Portrait photos reach the model sideways: worse reads, more retries | M | C code, S effect | `data/GeminiRepository.kt` | Rotate by EXIF after decoding | S | compile | Implemented; runtime verification blocked |
 | G4 | QR / deep-link payloads are inflated with no size cap on the main thread | A crafted link can freeze or kill the app | M | C | `PlayShareSerializer.kt`, `SessionShareSerializer.kt` | Cap input and inflated size | S | unit tests | Fixed and verified |
@@ -199,8 +199,8 @@ Each batch ends with `:app:compileDebugKotlin` and `:app:testDebugUnitTest`.
 | `:app:lintDebug` | **passes**, 0 errors (2 before), 139 warnings |
 | `:app:assembleDebug` | passes, `app/build/outputs/apk/debug/board-flow-debug.apk` |
 | `node --test relay/test/relay.test.mjs` | passes, 3 tests (relay not changed) |
-| Device run | not done: no device, emulator or `adb` here |
-| Release (R8) build | not done: needs the release keystore; no new reflection or keep-rule needs were added |
+| Emulator run | done on 2026-12-13, Android 16 (API 36), fake data and no live services; see "Emulator run" |
+| Release (R8) build | builds with the debug key, installs over the debug app with its data, main screens open without a crash |
 
 ## Final status
 
@@ -209,8 +209,8 @@ Meaning of the status column:
 - **Fixed and verified**: the changed rule is covered by a unit test that fails on the old behaviour, or
   by a check that was run (lint).
 - **Implemented; runtime verification blocked**: the change compiles, was re-read against its callers
-  and passes lint, but its effect shows only on a device or against BGG / Google / Gemini, which this
-  environment does not have. Each needs a manual check, listed below.
+  and passes lint, but its effect was not exercised: most need BGG, Google or Gemini with a real account.
+- **Fixed and verified (emulator)**: the behaviour was checked in the running app.
 - **Deferred**: not done, with the reason in "Deferred".
 
 Known limits of what was fixed:
@@ -224,22 +224,35 @@ Known limits of what was fixed:
   that run; re-reading the sheet after a failed insert would close it.
 - S5. The silent startup refresh now leaves `lastSyncedAt` alone when a step failed; it still logs nothing.
 - A5. When a draft's rulebook file is gone on a re-run, the worker still fails without a notification.
-- A6. Glance may keep showing the data it loaded while its session is alive; the refresh takes effect
-  on the next session. Not observable without a device.
 - B2. `bggPlaySaveError` treats a JSON `error` value as a refusal. The success shape is from the
   existing parser; the refusal shape could not be confirmed against BGG here.
 
-Manual checks to do on a device (none could be run here):
+## Emulator run (2026-12-13)
 
-1. Journal: pull to refresh in airplane mode shows an error, no crash (P1).
-2. Log the same co-op game twice in one day, the second while offline: both stay in the Journal and
-   the second posts when back online (P4).
-3. Settings > Data: import a non-backup file (refused with a message); import a real backup; export (P6, P9).
-4. Sync: connect a sheet whose tab is not named GAMES; import a semicolon CSV and a file without
-   `objectid`; refresh the collection offline and see "Finished with errors" (S2, S4, S5).
-5. Widget camera cold start, scan, rotate on the form: the form stays (A1).
-6. Open a `boardflow://play-import?...` link while the app is running (A4).
-7. Scan: leave the scanner while "Sending to AI" and open another game; nothing arrives later (G1).
-   Portrait photo of a sheet reads as well as a landscape one (G3).
-8. Add and remove each widget; log a play and watch the widgets update (A6).
-9. Smoke-test the release variant as `AGENTS.md` describes before the next release.
+The first version of this document said no `adb` or emulator was available. That was wrong: both are in
+the Android SDK (`sdk.dir` in `local.properties`), only not on `PATH`. The checks were then run on a
+throwaway emulator with invented plays and accounts, offline or behind a proxy that never answers.
+
+Defects the run found, now fixed and retested:
+
+- **G1 was only half fixed.** The top bar arrow cancelled a scan, the system Back gesture did not, so the
+  answer could still land in the next form. Back now goes through `leaveScan()`. Cancelling also aborts
+  the request; before, the photo upload ran on for up to 60 seconds.
+- **A6 did not work while a widget was live.** `updateAll` only redraws a running Glance session with the
+  data it loaded earlier, so a saved play did not show. The content now reloads on a data version.
+- **P1 no longer crashed, but failed silently** when the Journal already had plays. It now says so.
+- A stale incremental build showed "v6.7.1" in Settings: Kotlin had inlined the old version. Not a source
+  defect; run `:app:compileDebugKotlin --rerun` (or a clean build) after a version bump.
+
+Passed: P1, P4 (two identical plays on one day both stay, also after a restart), P6 (CSV and damaged
+backup refused, good one restored), P9, S5, A1, A2, A4, A6 (update and alarm cancelled on removal), A7,
+A9, G1.
+
+Still to check by hand, because they need a real account, key or paper sheet:
+
+1. Posting, editing and deleting plays on BGG, including the queued second play going out (P4).
+2. Sheets: connect a sheet whose tab is not named GAMES; import a semicolon CSV and one without
+   `objectid`; create Drive folders (S2, S4, S6).
+3. Gemini: a portrait photo reads as well as a landscape one (G3); "Choose another game", then the
+   camera button (A3); two rulebook drafts at once, and one interrupted by a lost connection (A5, A8).
+4. TalkBack on the 1x1 widget (A10).

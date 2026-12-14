@@ -771,6 +771,8 @@ fun BoardFlowApp(
                     backStack.arguments?.getString("gameName") ?: "",
                     "UTF-8"
                 )
+                // System back leaves like the top bar arrow does, so the scan is cancelled too.
+                BackHandler { leaveScan() }
                 ScanScreen(
                     viewModel = appViewModel,
                     gameName = gameName,

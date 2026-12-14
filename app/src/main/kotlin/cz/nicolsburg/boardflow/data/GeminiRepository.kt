@@ -9,9 +9,14 @@ import android.util.Log
 import cz.nicolsburg.boardflow.BuildConfig
 import cz.nicolsburg.boardflow.model.ExtractedPlay
 import cz.nicolsburg.boardflow.model.PlayerResult
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -21,6 +26,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class GeminiRepository {
 
@@ -48,6 +54,12 @@ class GeminiRepository {
         onModelUnavailable: ((String) -> Unit)? = null,
         onStreamingStarted: (() -> Unit)? = null
     ): Result<ExtractedPlay> = withContext(Dispatchers.IO) {
+        // The request blocks its thread, so cancelling the coroutine alone would leave it running for
+        // up to a minute after the user walked away from the scan.
+        val activeCall = AtomicReference<Call?>()
+        val aborter = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { activeCall.get()?.cancel() }
+        }
         runCatching {
             val startTime = System.currentTimeMillis()
             logGemini("request score-extract start initialModel=$modelName file=${imageFile.name} size=${imageFile.length()}B availableModels=${availableModels.size} availableApiKeys=${availableApiKeys.size}")
@@ -73,7 +85,10 @@ class GeminiRepository {
                 val attemptStart = System.currentTimeMillis()
                 logGemini("request score-extract attempt=$attempts/$maxAttempts model=$currentModel key=${currentKeyIndex + 1}/${allKeys.size} url=${redactApiKey(url)}")
 
-                val response = client.newCall(request).execute()
+                val call = client.newCall(request)
+                activeCall.set(call)
+                ensureActive()
+                val response = call.execute()
                 val attemptMs = System.currentTimeMillis() - attemptStart
 
                 // For error responses, read the full body for logging/quota detection.
@@ -189,7 +204,7 @@ class GeminiRepository {
             val totalMs = System.currentTimeMillis() - startTime
             logGemini("failure score-extract exhausted attempts=$maxAttempts totalMs=$totalMs")
             throw Exception("Failed after $maxAttempts attempts")
-        }
+        }.also { aborter.cancel() }
     }
 
     private fun findNextModel(currentModel: String, availableModels: List<String>): String? =

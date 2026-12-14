@@ -45,7 +45,7 @@ BoardFlow currently supports all of the following:
 - session continuation / play-again flows
 - Quick Setup cheat sheets per game (box -> table -> first turn): player-count and expansion/module-aware steps with quantities, a session-only checklist, "Easy to forget" and "Start playing" cards, and a `Start game` action that starts the play timer. Guides are portable JSON in the repo-root `setup-guides/` folder, bundled into the APK and served as a remote catalog from GitHub
 - challenge notifications via `ChallengeNotificationWorker` (WorkManager): deadline warning (3 days out), completion, and streak-broken alerts; gated on `POST_NOTIFICATIONS` permission. "Play unplayed owned games" needs the collection and gets no notifications (and is left off `StatsWidget`, like streak challenges)
-- widgets are redrawn when the stored plays change (`AppViewModel` -> `AppContainer.refreshWidgets` -> `BoardFlowWidgets.refreshAll`), besides their own repeating alarm, which each receiver cancels in `onDisabled`
+- widgets are redrawn when the stored plays change (`AppViewModel` -> `AppContainer.refreshWidgets` -> `BoardFlowWidgets.refreshAll`), besides their own repeating alarm, which each receiver cancels in `onDisabled`. A refresh raises `BoardFlowWidgets.dataVersion`, which makes a live Glance session reload; `updateAll` alone only recomposes what it loaded before
 
 When changing the app, keep those flows in mind. A fix in one area often has consequences for history, roster matching, sync, or backup behavior.
 
@@ -643,6 +643,8 @@ Also use this when startup behavior, resources, or packaging may be affected:
 If you only changed docs or a very small behavior fix, compile is usually enough.
 
 Release builds are shrunk with R8. Before a release, smoke-test the release variant: build it signed with the debug key so it installs over the debug app without losing data (`./gradlew.bat :app:assembleRelease -Pandroid.injected.signing.store.file=<debug.keystore> -Pandroid.injected.signing.store.password=android -Pandroid.injected.signing.key.alias=androiddebugkey -Pandroid.injected.signing.key.password=android`), then build the real one with `:app:assembleRelease` / `:app:bundleRelease`. Releases: bump `versionCode` / `versionName`, build with `CONTRIBUTION_RELAY_URL` set, tag `vX.Y.Z`, and attach both `BoardFlow-X.Y.Z.apk` (release) and `BoardFlow-X.Y.Z-debug.apk` (debug) to the GitHub release, with notes covering every version since the last release. Interim test builds are `vX.Y.Z-debug.N` pre-releases; delete them (and their tags) once the release is out. Google Play steps are in `play-store/PLAY_RELEASE.md`.
+
+`adb` and the emulator are not on `PATH`: use `platform-tools/adb.exe` and `emulator/emulator.exe` under `sdk.dir` from `local.properties`.
 
 On this Windows machine Java and git sit behind HTTPS inspection: add `-Djavax.net.ssl.trustStoreType=Windows-ROOT` to Gradle when it needs to download dependencies, and use `git -c http.sslBackend=schannel` for fetch / pull / push.
 

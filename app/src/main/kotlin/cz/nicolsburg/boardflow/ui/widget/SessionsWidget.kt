@@ -10,6 +10,9 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.os.SystemClock
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -57,6 +60,10 @@ import cz.nicolsburg.boardflow.data.CanonicalCollectionStore
 import cz.nicolsburg.boardflow.model.LoggedPlay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -127,15 +134,29 @@ open class SessionGlanceWidget : GlanceAppWidget() {
     // ── Glance entry point ────────────────────────────────────────────────────
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val (snapshot, _) = computeSnapshot(context)
+        val loadedVersion = BoardFlowWidgets.dataVersion.value
+        val loaded = loadContent(context)
 
+        provideContent {
+            // While a Glance session is alive, updateAll only recomposes: what was loaded above would
+            // stay on screen. A new data version makes the running session load again.
+            val version by BoardFlowWidgets.dataVersion.collectAsState()
+            val content by produceState(loaded, version) {
+                if (version != loadedVersion) value = loadContent(context)
+            }
+            WidgetRoot(content.snapshot, content.header, content.header)
+        }
+    }
+
+    private class WidgetContent(val snapshot: WidgetSnapshot, val header: Bitmap?)
+
+    private suspend fun loadContent(context: Context): WidgetContent {
+        val (snapshot, _) = computeSnapshot(context)
         val fullTitle = "Board Flow – ${snapshot.header}"
         val headerBmp = withContext(Dispatchers.Default) {
             runCatching { renderHeader(context, fullTitle, 17f, snapshot.accentColor) }.getOrNull()
         }
-        val (headerSmallBmp, headerLargeBmp) = headerBmp to headerBmp
-
-        provideContent { WidgetRoot(snapshot, headerSmallBmp, headerLargeBmp) }
+        return WidgetContent(snapshot, headerBmp)
     }
 
     // ── Layout dispatcher ─────────────────────────────────────────────────────
@@ -484,7 +505,7 @@ class SessionWidget : GlanceAppWidgetReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         when (intent.action) {
-            SessionGlanceWidget.ACTION_ROTATE -> MainScope().launch { SessionGlanceWidget().updateAll(context) }
+            SessionGlanceWidget.ACTION_ROTATE -> MainScope().launch { BoardFlowWidgets.refresh(context, SessionGlanceWidget()) }
             AppWidgetManager.ACTION_APPWIDGET_UPDATE,
             AppWidgetManager.ACTION_APPWIDGET_ENABLED -> scheduleRefresh(context)
         }
@@ -515,9 +536,16 @@ class SessionWidget : GlanceAppWidgetReceiver() {
 
 /** Redraws every BoardFlow widget; called after plays change so they do not wait for their timer. */
 object BoardFlowWidgets {
-    suspend fun refreshAll(context: Context) {
-        runCatching { SessionGlanceWidget().updateAll(context) }
-        runCatching { DailyInsightGlanceWidget().updateAll(context) }
-        runCatching { StatsGlanceWidget().updateAll(context) }
+    private val _dataVersion = MutableStateFlow(0)
+
+    /** Goes up whenever widgets should read the stored plays again; running sessions follow it. */
+    internal val dataVersion: StateFlow<Int> = _dataVersion.asStateFlow()
+
+    suspend fun refreshAll(context: Context) =
+        refresh(context, SessionGlanceWidget(), DailyInsightGlanceWidget(), StatsGlanceWidget())
+
+    internal suspend fun refresh(context: Context, vararg widgets: GlanceAppWidget) {
+        _dataVersion.update { it + 1 }
+        widgets.forEach { widget -> runCatching { widget.updateAll(context) } }
     }
 }

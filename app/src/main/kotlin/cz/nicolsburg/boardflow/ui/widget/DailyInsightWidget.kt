@@ -8,7 +8,6 @@ import android.content.Intent
 import android.os.SystemClock
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
-import androidx.glance.appwidget.updateAll
 import cz.nicolsburg.boardflow.data.CanonicalCollectionStore
 import cz.nicolsburg.boardflow.model.InsightRarity
 import cz.nicolsburg.boardflow.ui.history.buildSmartObservations
@@ -90,7 +89,7 @@ class DailyInsightWidget : GlanceAppWidgetReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         when (intent.action) {
-            ACTION_ROTATE -> MainScope().launch { DailyInsightGlanceWidget().updateAll(context) }
+            ACTION_ROTATE -> MainScope().launch { BoardFlowWidgets.refresh(context, DailyInsightGlanceWidget()) }
             AppWidgetManager.ACTION_APPWIDGET_UPDATE,
             AppWidgetManager.ACTION_APPWIDGET_ENABLED -> scheduleRotation(context)
         }

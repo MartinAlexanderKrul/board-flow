@@ -1750,7 +1750,8 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    fun fetchBggPlays() {
+    /** [onFailed] lets the Journal say so when it keeps showing the plays it already has. */
+    fun fetchBggPlays(onFailed: () -> Unit = {}) {
         viewModelScope.launch {
             _bggPlaysLoading.value = true; _bggPlaysError.value = null
             val postedBeforeFetch = postedLocalPlayIds(container.canonicalCollectionStore.getLoggedPlays())
@@ -1766,7 +1767,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                     _bggPlaysCacheAgeMinutes.value = container.canonicalCollectionStore.getBggPlaysCacheAgeMinutes()
                     fetchMissingHistoryThumbnails()
                 }
-                .onFailure { _bggPlaysError.value = it.message }
+                .onFailure { _bggPlaysError.value = it.message; onFailed() }
             _bggPlaysLoading.value = false
         }
     }
