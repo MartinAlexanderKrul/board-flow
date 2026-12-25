@@ -223,7 +223,7 @@ class CanonicalCollectionStore private constructor(
     suspend fun getThumbnailCache(): Map<Int, Pair<String, String?>> =
         dao.getAllThumbnailCache().associate { it.gameId to (it.gameName to it.thumbnailUrl) }
 
-    /** BGG details stored for games outside the collection, fetched at most [maxAgeMs] ago. */
+    /** BGG details stored for collection games (by a refresh) and games opened outside it, fetched at most [maxAgeMs] ago. */
     suspend fun getBggGameDetails(ids: Collection<Int>, maxAgeMs: Long = BGG_DETAILS_MAX_AGE_MS): Map<Int, BggApiClient.ThingDetail> {
         if (ids.isEmpty()) return emptyMap()
         val oldest = System.currentTimeMillis() - maxAgeMs

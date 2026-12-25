@@ -48,6 +48,7 @@ import cz.nicolsburg.boardflow.model.PlayerRecognitionHint
 import cz.nicolsburg.boardflow.model.ScanRecognitionResult
 import cz.nicolsburg.boardflow.model.GameItem
 import cz.nicolsburg.boardflow.model.BigBox
+import cz.nicolsburg.boardflow.model.CollectionSplit
 import cz.nicolsburg.boardflow.model.GameRelations
 import cz.nicolsburg.boardflow.model.LogPlayPrefill
 import cz.nicolsburg.boardflow.model.PlayTimer
@@ -86,6 +87,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
@@ -1716,6 +1718,16 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         val shown = if (expected.isEmpty()) local else local.map { if (it.id in expected) it.copy(postedToBgg = true) else it }
         ExpansionPlays.link(mergeHistorySources(shown, remote), collection.expansionGameIds(), baseGamesOf)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** BGG ids of the owned games that are expansions (Journal > Stats > Collection). */
+    val ownedExpansionIds: StateFlow<Set<String>> = combine(_collectionItems, _expansionBaseGames) { collection, baseGamesOf ->
+        val owned = collection.filter { it.isOwned }
+        // A game's type does not change, so stored details count however old they are.
+        val types = container.canonicalCollectionStore
+            .getBggGameDetails(owned.mapNotNull { it.objectId.toIntOrNull() }, maxAgeMs = Long.MAX_VALUE)
+            .mapValues { (_, detail) -> detail.type }
+        CollectionSplit.expansions(owned, types, baseGamesOf).mapTo(hashSetOf<String>()) { it.objectId }
+    }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
     /** One play per sitting: the Journal, stats and challenges count a base game and its expansions once. */
     val sessionPlays: StateFlow<List<LoggedPlay>> = historyPlays

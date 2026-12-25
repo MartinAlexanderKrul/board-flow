@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -131,6 +132,7 @@ fun CollectionStatsTab(
     games: List<GameItem>,
     onMarkAsPlayed: (gameId: Int, gameName: String) -> Unit = { _, _ -> },
     historyPlayCounts: Map<Int, Int> = emptyMap(),
+    expansionIds: Set<String> = emptySet(),
     onGameTapped: (GameItem) -> Unit = {},
 ) {
     var markedObjectIds by remember(games) { mutableStateOf(emptySet<String>()) }
@@ -167,7 +169,11 @@ fun CollectionStatsTab(
         contentPadding = PaddingValues(Spacing.lg),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item { OverviewCard(stats) }
+        item {
+            OverviewCard(stats, ownedExpansions = remember(games, expansionIds) {
+                games.count { it.isOwned && it.objectId in expansionIds }
+            })
+        }
         if (stats.playDepth.isNotEmpty()) {
             item { PlayDepthCard(stats) }
         }
@@ -194,25 +200,52 @@ fun CollectionStatsTab(
 // ── Cards ─────────────────────────────────────────────────────────────────────
 
 @Composable
-private fun OverviewCard(stats: CollectionStats) {
+private fun OverviewCard(stats: CollectionStats, ownedExpansions: Int) {
+    // Tapping Owned swaps it for two stats, base games and expansions; tapping either swaps back.
+    var showOwnedSplit by rememberSaveable { mutableStateOf(false) }
     SectionCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            BigStat(
-                value = stats.totalOwned.toString(),
-                label = "Owned",
-                icon = { Icon(Icons.Default.Inventory2, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) },
-            )
+            // Same padding on every stat, so the tappable ones line up with the others.
+            val statPadding = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs)
+            val ownedModifier = Modifier
+                .clip(BoardFlowShape.Control)
+                .clickable(onClickLabel = if (showOwnedSplit) "Show total owned" else "Show base games and expansions") {
+                    showOwnedSplit = !showOwnedSplit
+                }
+                .sizeIn(minWidth = Dimens.MinTouchTarget, minHeight = Dimens.MinTouchTarget)
+                .then(statPadding)
+            if (showOwnedSplit) {
+                BigStat(
+                    value = (stats.totalOwned - ownedExpansions).toString(),
+                    label = "Base games",
+                    modifier = ownedModifier,
+                )
+                BigStat(
+                    value = ownedExpansions.toString(),
+                    label = "Expansions",
+                    modifier = ownedModifier,
+                )
+            } else {
+                BigStat(
+                    value = stats.totalOwned.toString(),
+                    label = "Owned",
+                    modifier = ownedModifier,
+                    icon = { Icon(Icons.Default.Inventory2, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+                )
+            }
             BigStat(
                 value = stats.wishlistCount.toString(),
                 label = "Wishlist",
+                modifier = statPadding,
                 icon = { Icon(Icons.Default.Bookmark, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) },
             )
             BigStat(
                 value = stats.unplayedCount.toString(),
                 label = "Unplayed",
+                modifier = statPadding,
             )
         }
 
@@ -415,9 +448,10 @@ private fun CardTitle(text: String) {
 private fun BigStat(
     value: String,
     label: String,
+    modifier: Modifier = Modifier,
     icon: (@Composable () -> Unit)? = null,
 ) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         if (icon != null) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,

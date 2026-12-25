@@ -326,7 +326,7 @@ If the user presses back from `NewPlayScreen` while in correction mode, `exitQui
 ### Collection
 
 - collection data is loaded through sync and propagated from the canonical Room snapshot
-- tabs are `My Shelf` and `Sleeves`; collection stats live in Journal → Stats behind a `Plays | Collection` switch (`HistoryScreen`, `CollectionStatsTab`). Membership (owned / wishlist / played) is no
+- tabs are `My Shelf` and `Sleeves`; collection stats live in Journal → Stats behind a `Plays | Collection` switch (`HistoryScreen`, `CollectionStatsTab`). Tapping `Owned` there swaps the total for two stats, `Base games` and `Expansions`, and tapping either swaps back (`AppViewModel.ownedExpansionIds`, rules in `model/CollectionSplit.kt`): BGG's own item type decides, which a collection refresh stores for every fetched game in `bgg_game_details` because the collection lists owned expansions as "boardgame"; games without a stored type fall back to the known base-game links and the names. Membership (owned / wishlist / played) is no
   longer separate tabs — it lives in the `My Shelf` filter sheet as two single-select
   dimensions:
   - **Show** (`OwnershipFilter`): `Owned` (default) / `Wishlist` / `Played, not owned` / `Any`

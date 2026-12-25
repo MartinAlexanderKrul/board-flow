@@ -846,6 +846,8 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
     ): List<BggApiClient.BggGame> {
         return try {
             val thingDetails = client.fetchThingDetails(games.map { it.objectid })
+            // Keeps BGG's own item type: the collection lists owned expansions as "boardgame".
+            collectionStore.saveBggGameDetails(thingDetails.values)
             val enriched = games.map { game ->
                 val detail = thingDetails[game.objectid] ?: return@map game
                 game.copy(
