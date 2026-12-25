@@ -29,7 +29,8 @@ class GuideDraftWorker(context: Context, params: WorkerParameters) : CoroutineWo
             title = "Drafting a guide for $gameName",
             text = "Gemini is reading the rulebook. This can take a few minutes.",
             icon = R.drawable.ic_stat_guide,
-            openIntent = openQuickSetup()
+            openIntent = openQuickSetup(),
+            requestCode = progressId()
         )
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(progressId(), notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -44,12 +45,18 @@ class GuideDraftWorker(context: Context, params: WorkerParameters) : CoroutineWo
         if (gameId <= 0 || !pdf.exists()) return Result.failure(workDataOf(KEY_ERROR to "The rulebook file is gone. Pick it again."))
         runCatching { setForeground(getForegroundInfo()) }
 
+        // The rulebook stays when the work is stopped (network lost, time limit): WorkManager runs it
+        // again and needs the file. It goes once there is a result.
         val problem = try {
             AppContainer.get(applicationContext).guideDraftService
                 .draftFromFile(pdf, inputData.getString(KEY_SOURCE_NAME), gameId, gameName)
-        } finally {
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
             pdf.delete()
+            throw e
         }
+        pdf.delete()
 
         if (problem == null) {
             BackgroundNotifications.result(

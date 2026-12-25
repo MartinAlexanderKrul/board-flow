@@ -51,6 +51,10 @@ class BggApiClient(private val xmlApiToken: String = "") {
                 } else {
                     HttpLoggingInterceptor.Level.NONE
                 }
+                // Debug builds are handed out too: a shared log must not hold a live BGG session.
+                redactHeader("Cookie")
+                redactHeader("Set-Cookie")
+                redactHeader("Authorization")
             }
         )
         .build()
@@ -177,7 +181,9 @@ class BggApiClient(private val xmlApiToken: String = "") {
 
     suspend fun fetchWishlistGameItems(username: String, password: String? = null): List<GameItem> {
         password?.let { loginIfNeeded(username, it) }
-        val body = fetchWithRetry("https://boardgamegeek.com/xmlapi2/collection?username=$username&wishlist=1&stats=1")
+        val body = fetchWithRetry("https://boardgamegeek.com/xmlapi2/collection?username=${java.net.URLEncoder.encode(username, "UTF-8")}&wishlist=1&stats=1")
+        // An unknown user is HTTP 200 with an <errors> document; read as a list it would be "no games".
+        if (body.contains("<errors")) throw RuntimeException("BGG rejected the wishlist read. Check the BGG username.")
         val doc = xmlFactory.newDocumentBuilder().parse(InputSource(StringReader(body)))
         doc.documentElement.normalize()
         val items = doc.getElementsByTagName("item")
@@ -250,8 +256,10 @@ class BggApiClient(private val xmlApiToken: String = "") {
 
 suspend fun fetchCollection(username: String, password: String? = null): List<BggGame> {
         password?.let { loginIfNeeded(username, it) }
-        val url = "https://boardgamegeek.com/xmlapi2/collection?username=$username&own=1&stats=1"
+        val url = "https://boardgamegeek.com/xmlapi2/collection?username=${java.net.URLEncoder.encode(username, "UTF-8")}&own=1&stats=1"
         val body = fetchWithRetry(url)
+        // An unknown user is HTTP 200 with an <errors> document; read as a list it would be cached as "no games".
+        if (body.contains("<errors")) throw RuntimeException("BGG rejected the collection read. Check the BGG username.")
         val doc = xmlFactory.newDocumentBuilder().parse(InputSource(StringReader(body)))
         doc.documentElement.normalize()
         val items = doc.getElementsByTagName("item")

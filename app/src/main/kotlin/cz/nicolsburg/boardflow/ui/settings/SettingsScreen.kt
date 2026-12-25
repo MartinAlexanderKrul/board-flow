@@ -255,13 +255,20 @@ fun SettingsScreen(
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) {
-            try {
-                context.contentResolver.openOutputStream(uri)?.use {
-                    it.write(viewModel.exportData(includeSensitiveBackup).toByteArray())
+            // Reading the database and writing the file can take a while: not on the main thread.
+            guideScope.launch {
+                try {
+                    val json = viewModel.exportData(includeSensitiveBackup)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        (context.contentResolver.openOutputStream(uri) ?: throw Exception("Could not open the file"))
+                            .use { it.write(json.toByteArray()) }
+                    }
+                    messenger.show("Data exported successfully")
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    messenger.show("Export failed: ${e.message}")
                 }
-                messenger.show("Data exported successfully")
-            } catch (e: Exception) {
-                messenger.show("Export failed: ${e.message}")
             }
         }
     }
@@ -304,18 +311,19 @@ fun SettingsScreen(
             dismissLabel = "Cancel",
             kind = BoardFlowConfirmationKind.DESTRUCTIVE,
             onConfirm = {
-                try {
-                    viewModel.importData(pendingJson)
-                    username = prefs.bggUsername
-                    password = prefs.bggPassword
-                    apiKey = prefs.geminiApiKey
-                    extraKeys = prefs.getGeminiExtraApiKeys()
-                    modelEndpoint = prefs.geminiModelEndpoint
-                    syncViewModel.reloadLocalSyncPreferences()
-                    syncViewModel.loadCachedCollection()
-                    messenger.show("Data imported successfully")
-                } catch (e: Exception) {
-                    messenger.show("Import failed: ${e.message}")
+                viewModel.importData(pendingJson) { error ->
+                    if (error != null) {
+                        messenger.show("Import failed: $error")
+                    } else {
+                        username = prefs.bggUsername
+                        password = prefs.bggPassword
+                        apiKey = prefs.geminiApiKey
+                        extraKeys = prefs.getGeminiExtraApiKeys()
+                        modelEndpoint = prefs.geminiModelEndpoint
+                        syncViewModel.reloadLocalSyncPreferences()
+                        syncViewModel.loadCachedCollection()
+                        messenger.show("Data imported successfully")
+                    }
                 }
                 showImportConfirm = null
             },

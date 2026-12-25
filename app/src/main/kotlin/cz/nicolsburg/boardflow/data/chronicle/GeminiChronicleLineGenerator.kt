@@ -264,7 +264,9 @@ class GeminiChronicleLineGenerator : ChronicleLineGenerator {
         private const val MAX_ATTEMPTS = 10
     }
 
+    // Requests hold player names and quotes: debug builds only.
     private fun logGemini(message: String) {
+        if (!cz.nicolsburg.boardflow.BuildConfig.DEBUG) return
         val full = "GEMINI $message"
         if (full.length <= 3800) {
             Log.d(TAG, full)

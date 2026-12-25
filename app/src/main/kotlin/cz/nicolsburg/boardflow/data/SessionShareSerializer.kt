@@ -10,7 +10,6 @@ import java.util.Base64
 import java.util.UUID
 import java.util.zip.CRC32
 import java.util.zip.Deflater
-import java.util.zip.Inflater
 
 object SessionShareSerializer {
     private const val Prefix = "BFSESS1:"
@@ -47,9 +46,10 @@ object SessionShareSerializer {
 
     fun decode(raw: String): Result<List<LoggedPlay>> = runCatching {
         val payload = extractPayload(raw)
+        require(payload.length <= ShareLimits.MAX_ENCODED_CHARS) { "This share is too large." }
         val decodedBytes = Base64.getUrlDecoder().decode(payload)
         val decodedJson = runCatching {
-            String(inflate(decodedBytes), Charsets.UTF_8)
+            String(inflateBounded(decodedBytes), Charsets.UTF_8)
         }.getOrElse {
             String(decodedBytes, Charsets.UTF_8)
         }
@@ -61,12 +61,13 @@ object SessionShareSerializer {
         require(expectedChecksum == crc32(sessionJson.toString())) { "QR code data looks corrupted." }
 
         val playsArray = sessionJson.optJSONArray("plays") ?: JSONArray()
+        require(playsArray.length() <= ShareLimits.MAX_SESSION_PLAYS) { "This share has too many plays." }
         (0 until playsArray.length()).map { i ->
             val playObj = playsArray.getJSONObject(i).apply {
                 put("id", UUID.randomUUID().toString())
                 put("postedToBgg", false)
             }
-            BackupSerializer.jsonToPlay(playObj)
+            BackupSerializer.jsonToPlay(playObj).validatedShare()
         }
     }
 
@@ -103,17 +104,4 @@ object SessionShareSerializer {
         return output.copyOf(length)
     }
 
-    private fun inflate(input: ByteArray): ByteArray {
-        val inflater = Inflater()
-        inflater.setInput(input)
-        val out = java.io.ByteArrayOutputStream(input.size * 4 + 1024)
-        val buf = ByteArray(4096)
-        while (!inflater.finished()) {
-            val n = inflater.inflate(buf)
-            if (n == 0) break
-            out.write(buf, 0, n)
-        }
-        inflater.end()
-        return out.toByteArray()
-    }
 }

@@ -1,6 +1,8 @@
 ﻿package cz.nicolsburg.boardflow.data
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import cz.nicolsburg.boardflow.model.BggCredentials
@@ -17,19 +19,46 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-class SecurePreferences(context: Context) {
-
-    private val masterKey = MasterKey.Builder(context)
+/** Opens the encrypted preferences file with the device's keystore key. */
+private fun createEncryptedPrefs(context: Context): SharedPreferences {
+    val masterKey = MasterKey.Builder(context)
         .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
         .build()
-
-    private val prefs = EncryptedSharedPreferences.create(
+    return EncryptedSharedPreferences.create(
         context,
-        "bgg_secure_prefs",
+        SECURE_PREFS_FILE,
         masterKey,
         EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
     )
+}
+
+private const val SECURE_PREFS_FILE = "bgg_secure_prefs"
+private val securePrefsLock = Any()
+
+/**
+ * The file can only be read with the keystore key it was written with. When that key is gone (the
+ * file was carried to another phone, or the keystore lost it), opening throws on every start, in the
+ * app and in its background workers. Start again with an empty file then: the account and settings
+ * have to be entered again, while plays and the collection are in the database and are not touched.
+ */
+private fun openPrefs(context: Context): SharedPreferences = synchronized(securePrefsLock) {
+    try {
+        createEncryptedPrefs(context)
+    } catch (e: Exception) {
+        Log.e("SecurePreferences", "Encrypted preferences could not be opened; starting with an empty file", e)
+        context.deleteSharedPreferences(SECURE_PREFS_FILE)
+        runCatching {
+            java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                .deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+        }
+        createEncryptedPrefs(context)
+    }
+}
+
+class SecurePreferences(context: Context) {
+
+    private val prefs: SharedPreferences = openPrefs(context.applicationContext)
     private val storageDir = File(context.filesDir, "boardflow_store").also { it.mkdirs() }
 
     var bggUsername: String
@@ -749,6 +778,8 @@ class SecurePreferences(context: Context) {
             statsPlayScope = statsPlayScope,
             recommendationsEnabled = recommendationsEnabled,
             chronicleEnabled = chronicleEnabled,
+            showPlayerAvatarsInPlays = showPlayerAvatarsInPlays,
+            expansionPlaysInWinStats = expansionPlaysInWinStats,
             sleevePreferredManufacturer = sleevePreferredManufacturer,
             sheetTabName = sheetTabName,
             syncSpreadsheetId = syncSpreadsheetId,
@@ -782,6 +813,8 @@ class SecurePreferences(context: Context) {
                 if (s.has("statsPlayScope")) statsPlayScope = s.getString("statsPlayScope")
                 if (s.has("recommendationsEnabled")) recommendationsEnabled = s.getBoolean("recommendationsEnabled")
                 if (s.has("chronicleEnabled")) chronicleEnabled = s.getBoolean("chronicleEnabled")
+                if (s.has("showPlayerAvatarsInPlays")) showPlayerAvatarsInPlays = s.optBoolean("showPlayerAvatarsInPlays", true)
+                if (s.has("expansionPlaysInWinStats")) expansionPlaysInWinStats = s.optBoolean("expansionPlaysInWinStats", false)
                 if (s.has("sleevePreferredManufacturer")) sleevePreferredManufacturer = s.getString("sleevePreferredManufacturer")
                 if (s.has("sheetTabName")) sheetTabName = s.getString("sheetTabName")
                 when {

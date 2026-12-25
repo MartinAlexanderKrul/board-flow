@@ -8,7 +8,6 @@ import android.content.Intent
 import android.os.SystemClock
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
-import androidx.glance.appwidget.updateAll
 import cz.nicolsburg.boardflow.data.CanonicalCollectionStore
 import cz.nicolsburg.boardflow.model.InsightRarity
 import cz.nicolsburg.boardflow.ui.history.buildSmartObservations
@@ -90,11 +89,23 @@ class DailyInsightWidget : GlanceAppWidgetReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         when (intent.action) {
-            ACTION_ROTATE -> MainScope().launch { DailyInsightGlanceWidget().updateAll(context) }
+            ACTION_ROTATE -> MainScope().launch { BoardFlowWidgets.refresh(context, DailyInsightGlanceWidget()) }
             AppWidgetManager.ACTION_APPWIDGET_UPDATE,
             AppWidgetManager.ACTION_APPWIDGET_ENABLED -> scheduleRotation(context)
         }
     }
+
+    /** The last widget of this kind is gone: stop the alarm that kept waking the app for it. */
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        (context.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(rotationIntent(context))
+    }
+
+    private fun rotationIntent(context: Context): PendingIntent = PendingIntent.getBroadcast(
+        context, 3,
+        Intent(context, DailyInsightWidget::class.java).apply { action = ACTION_ROTATE },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
 
     private fun scheduleRotation(context: Context) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
@@ -102,11 +113,7 @@ class DailyInsightWidget : GlanceAppWidgetReceiver() {
             AlarmManager.ELAPSED_REALTIME,
             SystemClock.elapsedRealtime() + SessionGlanceWidget.INTERVAL_MS,
             SessionGlanceWidget.INTERVAL_MS,
-            PendingIntent.getBroadcast(
-                context, 3,
-                Intent(context, DailyInsightWidget::class.java).apply { action = ACTION_ROTATE },
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            ),
+            rotationIntent(context),
         )
     }
 

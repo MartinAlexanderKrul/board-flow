@@ -13,10 +13,11 @@ import cz.nicolsburg.boardflow.model.PlayerResult
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** A section is null when the backup does not have it; the app then keeps what it holds. */
 data class ImportedBackupData(
-    val collectionSnapshot: List<GameItem>,
-    val loggedPlays: List<LoggedPlay>,
-    val cachedBggPlays: List<LoggedPlay>,
+    val collectionSnapshot: List<GameItem>?,
+    val loggedPlays: List<LoggedPlay>?,
+    val cachedBggPlays: List<LoggedPlay>?,
     val players: List<Player> = emptyList(),
     val challenges: List<Challenge> = emptyList(),
     val gameRecognitionHints: List<GameRecognitionHint> = emptyList(),
@@ -62,7 +63,9 @@ object BackupSerializer {
         cachedBggPlays: List<LoggedPlay>,
         setupGuides: List<String> = emptyList(),
         scoreSheets: List<String> = emptyList(),
-        scoreSheetsNotNeeded: List<String> = emptyList()
+        scoreSheetsNotNeeded: List<String> = emptyList(),
+        showPlayerAvatarsInPlays: Boolean? = null,
+        expansionPlaysInWinStats: Boolean? = null
     ): String {
         val root = JSONObject()
         root.put("version", 10)
@@ -75,6 +78,8 @@ object BackupSerializer {
             put("statsPlayScope", statsPlayScope)
             put("recommendationsEnabled", recommendationsEnabled)
             put("chronicleEnabled", chronicleEnabled)
+            showPlayerAvatarsInPlays?.let { put("showPlayerAvatarsInPlays", it) }
+            expansionPlaysInWinStats?.let { put("expansionPlaysInWinStats", it) }
             put("sleevePreferredManufacturer", sleevePreferredManufacturer)
             put("sheetTabName", sheetTabName)
             put("syncSpreadsheetId", syncSpreadsheetId)
@@ -217,28 +222,37 @@ object BackupSerializer {
         onMoodUsageOrder: (List<String>) -> Unit = {},
         clearLegacyCachedCollection: () -> Unit
     ): ImportedBackupData {
-        val root = JSONObject(json)
-        root.optJSONObject("settings")?.let(onSettings)
-        root.optJSONObject("secureSettings")?.let(onSecureSettings)
+        val root = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            throw IllegalArgumentException("This file is not a BoardFlow backup.")
+        }
+        require(BACKUP_KEYS.any(root::has)) { "This file is not a BoardFlow backup." }
+
+        // Everything is read first and the settings callbacks run last, so a backup that turns out to
+        // be damaged halfway changes nothing (not the BGG account or keys either).
+        val applySettings = mutableListOf<() -> Unit>()
+        root.optJSONObject("settings")?.let { applySettings += { onSettings(it) } }
+        root.optJSONObject("secureSettings")?.let { applySettings += { onSecureSettings(it) } }
 
         val importedPlayers = root.optJSONArray("players")?.let { arr ->
             (0 until arr.length()).map { i ->
-                val obj = arr.getJSONObject(i)
+                val obj = readItem("player", i) { arr.getJSONObject(i) }
                 val aliasArr = obj.optJSONArray("aliases") ?: JSONArray()
-                Player(
+                readItem("player", i) { Player(
                     id = obj.getString("id"),
                     displayName = obj.getString("displayName"),
                     aliases = (0 until aliasArr.length()).map { aliasArr.getString(it) },
                     bggUsername = obj.optString("bggUsername", ""),
                     isHidden = obj.optBoolean("isHidden", false),
                     color = obj.optString("color", "")
-                )
+                ) }
             }
         } ?: emptyList()
 
-        root.optJSONArray("recentGames")?.let { arr -> onRecentGamesJson(arr.toString()) }
-        root.optJSONArray("cachedCollection")?.let { clearLegacyCachedCollection() }
-        root.optJSONArray("availableModels")?.let { arr -> onAvailableModelsJson(arr.toString()) }
+        root.optJSONArray("recentGames")?.let { arr -> applySettings += { onRecentGamesJson(arr.toString()) } }
+        root.optJSONArray("cachedCollection")?.let { applySettings += { clearLegacyCachedCollection() } }
+        root.optJSONArray("availableModels")?.let { arr -> applySettings += { onAvailableModelsJson(arr.toString()) } }
 
         val importedGameHints = if (root.has("recognitionHints")) {
             val arr = root.optJSONArray("recognitionHints") ?: JSONArray()
@@ -278,12 +292,12 @@ object BackupSerializer {
         if (root.has("customMoods")) {
             val arr = root.optJSONArray("customMoods") ?: JSONArray()
             val moods = (0 until arr.length()).map { arr.getString(it) }.filter { it.isNotBlank() }
-            onCustomMoods(moods)
+            applySettings += { onCustomMoods(moods) }
         }
         if (root.has("moodUsageOrder")) {
             val arr = root.optJSONArray("moodUsageOrder") ?: JSONArray()
             val order = (0 until arr.length()).map { arr.getString(it) }.filter { it.isNotBlank() }
-            onMoodUsageOrder(order)
+            applySettings += { onMoodUsageOrder(order) }
         }
 
         val importedChallenges = if (root.has("challenges")) {
@@ -316,19 +330,26 @@ object BackupSerializer {
             }
         } else emptyList()
 
+        // Plays and the collection replace what the app holds, so one unreadable entry stops the import
+        // instead of quietly restoring less than was there.
         val importedLoggedPlays = root.optJSONArray("loggedPlays")?.let { arr ->
-            (0 until arr.length()).map { i -> jsonToPlay(arr.getJSONObject(i)) }
-        } ?: emptyList()
+            (0 until arr.length()).map { i -> readItem("play", i) { jsonToPlay(arr.getJSONObject(i)) } }
+        }
         val importedBggPlays = root.optJSONArray("cachedBggPlays")?.let { arr ->
-            (0 until arr.length()).map { i -> jsonToPlay(arr.getJSONObject(i)) }
-        } ?: emptyList()
-        val importedCollection = root.optJSONObject("collectionSnapshots")?.let { snapshots ->
-            val value = snapshots.optString(CANONICAL_SNAPSHOT_ID, "[]")
-            runCatching {
-                val array = JSONArray(value)
-                (0 until array.length()).map { index -> jsonToGameItem(array.getJSONObject(index)) }
-            }.getOrDefault(emptyList())
-        } ?: emptyList()
+            (0 until arr.length()).map { i -> readItem("BGG play", i) { jsonToPlay(arr.getJSONObject(i)) } }
+        }
+        val importedCollection = root.optJSONObject("collectionSnapshots")
+            ?.takeIf { it.has(CANONICAL_SNAPSHOT_ID) }
+            ?.let { snapshots ->
+                val array = try {
+                    JSONArray(snapshots.getString(CANONICAL_SNAPSHOT_ID))
+                } catch (e: Exception) {
+                    throw IllegalArgumentException("The backup is damaged: the collection could not be read.")
+                }
+                (0 until array.length()).map { index -> readItem("game", index) { jsonToGameItem(array.getJSONObject(index)) } }
+            }
+
+        applySettings.forEach { it() }
 
         return ImportedBackupData(
             collectionSnapshot = importedCollection,
@@ -349,6 +370,17 @@ object BackupSerializer {
             }
         )
     }
+
+    private val BACKUP_KEYS = listOf(
+        "version", "settings", "players", "loggedPlays", "cachedBggPlays", "collectionSnapshots", "challenges"
+    )
+
+    private inline fun <T> readItem(what: String, index: Int, read: () -> T): T =
+        try {
+            read()
+        } catch (e: Exception) {
+            throw IllegalArgumentException("The backup is damaged: $what ${index + 1} could not be read.")
+        }
 
     fun playToJson(p: LoggedPlay): JSONObject = JSONObject().apply {
         put("id", p.id)

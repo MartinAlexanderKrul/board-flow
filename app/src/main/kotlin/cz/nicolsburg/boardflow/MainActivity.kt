@@ -42,7 +42,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        intent?.let(::handleIntent)
+        // Only for a fresh start: after a rotation or other recreation the launch intent is still
+        // there, and handling it again would reopen the scanner over a half-filled form.
+        if (savedInstanceState == null) intent?.let(::handleIntent)
 
         container.securePreferences.run {
             syncViewModel.setSpreadsheetId(syncSpreadsheetId)
@@ -56,6 +58,7 @@ class MainActivity : ComponentActivity() {
 
         createNotificationChannels()
         scheduleWorkers()
+        if (savedInstanceState == null) sweepOldScanImages()
 
         setContent {
             BggCombinedTheme {
@@ -75,6 +78,26 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntent(intent)
+        // A play-import link opened while the app is running. (On a cold start the NavHost reads the
+        // launch intent itself.)
+        if (intent.action == Intent.ACTION_VIEW) intent.data?.let(appViewModel::requestOpenDeepLink)
+    }
+
+    /**
+     * Score sheet photos are only needed while a scan is read. They are kept for a day (a scan may
+     * still be retried) and then removed, so photos with names and handwriting do not pile up.
+     */
+    private fun sweepOldScanImages() {
+        val cacheDir = cacheDir
+        Thread {
+            runCatching {
+                val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+                cacheDir.listFiles { file ->
+                    file.isFile && file.lastModified() < cutoff &&
+                        (file.name.startsWith("score_") || file.name.startsWith("gallery_score_")) && file.name.endsWith(".jpg")
+                }?.forEach { it.delete() }
+            }
+        }.start()
     }
 
     /** Widget and notification taps; AppShell consumes the requests and navigates. */

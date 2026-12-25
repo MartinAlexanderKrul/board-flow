@@ -12,6 +12,7 @@ import cz.nicolsburg.boardflow.model.BggCredentials
 import cz.nicolsburg.boardflow.model.LoggedPlay
 import cz.nicolsburg.boardflow.model.PlayerResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -33,22 +34,30 @@ class BggRepository {
 
     companion object {
         private const val TAG = "BggRepository"
+        private const val PLAYS_PAGE_RETRIES = 3
+        private const val PLAYS_PAGE_RETRY_DELAY_MS = 3_000L
     }
 
     private val cookieStore = mutableMapOf<String, MutableList<Cookie>>()
 
+    // One repository serves posts, edits, ratings and history at once, so the store is guarded and
+    // requests get a copy of the list rather than the list a response may be changing.
     private val cookieJar = object : CookieJar {
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-            val valid = cookies.filter { it.expiresAt > System.currentTimeMillis() }
-            cookieStore.getOrPut(url.host) { mutableListOf() }.apply {
-                valid.forEach { newCookie ->
-                    removeAll { it.name == newCookie.name }
-                    add(newCookie)
+            val now = System.currentTimeMillis()
+            synchronized(cookieStore) {
+                cookieStore.getOrPut(url.host) { mutableListOf() }.apply {
+                    cookies.forEach { newCookie ->
+                        removeAll { it.name == newCookie.name }
+                        // An expired cookie is BGG taking it back: it replaces the old one with nothing.
+                        if (newCookie.expiresAt > now) add(newCookie)
+                    }
                 }
             }
         }
-        override fun loadForRequest(url: HttpUrl): List<Cookie> =
-            cookieStore[url.host] ?: emptyList()
+        override fun loadForRequest(url: HttpUrl): List<Cookie> = synchronized(cookieStore) {
+            cookieStore[url.host]?.toList() ?: emptyList()
+        }
     }
 
     private val client = OkHttpClient.Builder()
@@ -60,6 +69,10 @@ class BggRepository {
                 } else {
                     HttpLoggingInterceptor.Level.NONE
                 }
+                // Debug builds are handed out too: a shared log must not hold a live BGG session.
+                redactHeader("Cookie")
+                redactHeader("Set-Cookie")
+                redactHeader("Authorization")
             }
         )
         .build()
@@ -76,14 +89,11 @@ class BggRepository {
                 .url(url)
                 .header("Authorization", "Bearer $xmlApiToken")
                 .build()
-            val response = client.newCall(request).execute()
-            if (response.code == 401) {
-                return@runCatching emptyList()
-            }
-            if (!response.isSuccessful) {
-                return@runCatching emptyList()
-            }
-            val body = response.body?.string() ?: return@runCatching emptyList()
+            val body = client.newCall(request).execute().use { response ->
+                // 401 (token missing or rejected) and other refusals are a quiet empty result.
+                if (!response.isSuccessful) return@runCatching emptyList()
+                response.body?.string()
+            } ?: return@runCatching emptyList()
             runCatching { parseSearchResults(body) }.getOrDefault(emptyList())
         }
     }
@@ -148,7 +158,7 @@ class BggRepository {
                 .url("https://boardgamegeek.com/login/api/v1")
                 .post(body)
                 .build()
-            val response = client.newCall(request).execute()
+            client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 // BGG explains a rejected login in the body, e.g. {"errors":{"message":"Invalid Username/Password"}}.
                 val reason = runCatching {
@@ -164,7 +174,8 @@ class BggRepository {
                     }
                 )
             }
-            val hasCookies = cookieStore["boardgamegeek.com"]?.any { it.name == "SessionID" } == true
+            }
+            val hasCookies = synchronized(cookieStore) { cookieStore["boardgamegeek.com"]?.any { it.name == "SessionID" } == true }
             if (!hasCookies) throw Exception("BGG sign-in failed: no session received. Try again later.")
             Log.i(TAG, "Login success for ${credentials.username}")
         }
@@ -217,6 +228,8 @@ class BggRepository {
             val response = client.newCall(request).execute()
             val responseBody = response.body?.string() ?: ""
             if (!response.isSuccessful) throw Exception("Failed to log play: HTTP ${response.code}")
+            // Also for an edit, where the play id is known up front: BGG refuses with HTTP 200.
+            bggPlaySaveError(responseBody)?.let { throw Exception("BGG did not save the play: $it") }
             val savedPlayId = extractSavedPlayId(responseBody) ?: playId
             if (savedPlayId == null && !looksLikePlaySaveAccepted(responseBody)) {
                 throw Exception("Unexpected BGG response: $responseBody")
@@ -384,18 +397,32 @@ class BggRepository {
                 val url = "https://boardgamegeek.com/xmlapi2/plays?username=${
                     java.net.URLEncoder.encode(username, "UTF-8")
                 }&type=thing&page=$page"
-                val response = client.newCall(Request.Builder().url(url).build()).execute()
-                if (!response.isSuccessful) {
-                    if (page == 1) throw Exception("Failed to fetch plays: HTTP ${response.code}")
-                    break
-                }
-                val body = response.body?.string() ?: break
+                // A page that fails must fail the whole fetch: callers replace the cache with the result
+                // and delete local plays that are missing from it, so a short list would lose plays.
+                val body = fetchPlaysPage(url, page)
                 val (plays, total) = parsePlays(body)
                 allPlays.addAll(plays)
                 if (plays.isEmpty() || allPlays.size >= total) break
                 page++
             }
             allPlays
+        }
+    }
+
+    /** One page of play history; a busy BGG (429 / 5xx) is retried with a growing pause before giving up. */
+    private suspend fun fetchPlaysPage(url: String, page: Int): String {
+        var attempt = 0
+        while (true) {
+            val (code, body) = client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                response.code to if (response.isSuccessful) response.body?.string() else null
+            }
+            if (body != null) return body
+            val busy = code == 429 || code in 500..599
+            if (!busy || attempt >= PLAYS_PAGE_RETRIES) {
+                throw Exception("Failed to fetch plays (page $page): HTTP $code")
+            }
+            attempt++
+            delay(PLAYS_PAGE_RETRY_DELAY_MS * attempt)
         }
     }
 
@@ -506,6 +533,10 @@ class BggRepository {
             val response = client.newCall(request).execute()
             val body = response.body?.string() ?: ""
             if (!response.isSuccessful) throw Exception("Failed to rate game: HTTP ${response.code}")
+            // Only the error box is checked: what a saved rating answers with is not pinned down.
+            if (body.contains(MESSAGEBOX_ERROR, ignoreCase = true)) {
+                throw Exception("BGG did not save the rating: ${extractCollectionError(body) ?: "rejected"}")
+            }
             Log.i(TAG, "Rated game $gameId with $rating: ${body.take(100)}")
         }
     }

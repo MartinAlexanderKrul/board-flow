@@ -49,13 +49,17 @@ object ContributionPayload {
     /** A reviewed sheet as the catalog will hold it: id `community-<gameId>`, shown as shared. */
     fun scoreSheet(sheet: ScoreSheet, appVersion: String): JSONObject {
         val gameId = sheet.gameIds.first()
-        val shared = sheet.copy(id = "community-$gameId", origin = SheetOrigin.COMMUNITY, reviewed = true)
+        // Sources hold the name of the PDF the user picked, which can be a personal file name.
+        val shared = sheet.copy(id = "community-$gameId", origin = SheetOrigin.COMMUNITY, reviewed = true, sources = emptyList())
         return envelope(KIND_SCORE_SHEET, gameId, sheet.gameName, sheet.gameIds, ScoreSheetJson.write(shared), appVersion)
     }
 
     /** A reviewed guide as a community guide; the author is left out (the catalog's guides carry none). */
     fun setupGuide(guide: SetupGuide, appVersion: String): JSONObject {
-        val shared = guide.copy(provenance = guide.provenance.copy(origin = GuideOrigin.COMMUNITY, author = null, reviewed = true))
+        // Sources hold the name of the PDF the user picked, which can be a personal file name.
+        val shared = guide.copy(
+            provenance = guide.provenance.copy(origin = GuideOrigin.COMMUNITY, author = null, reviewed = true, sources = emptyList())
+        )
         return envelope(
             KIND_SETUP_GUIDE, guide.gameId, guide.gameName, guide.allGameIds,
             JSONObject(SetupGuideJson.toJsonString(shared)), appVersion

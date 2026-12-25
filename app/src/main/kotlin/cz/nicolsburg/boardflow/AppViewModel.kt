@@ -52,6 +52,14 @@ import cz.nicolsburg.boardflow.model.GameRelations
 import cz.nicolsburg.boardflow.model.LogPlayPrefill
 import cz.nicolsburg.boardflow.model.PlayTimer
 import cz.nicolsburg.boardflow.model.LoggedPlay
+import cz.nicolsburg.boardflow.model.historyCorrelationKey
+import cz.nicolsburg.boardflow.model.isLikelyLocalUuid
+import cz.nicolsburg.boardflow.model.localPlaysDeletedOnBgg
+import cz.nicolsburg.boardflow.model.matchLocalCopies
+import cz.nicolsburg.boardflow.model.mergeBggPlayLists
+import cz.nicolsburg.boardflow.model.mergeHistorySources
+import cz.nicolsburg.boardflow.model.postedLocalPlayIds
+import cz.nicolsburg.boardflow.model.signatureKey
 import cz.nicolsburg.boardflow.model.PlaySession
 import cz.nicolsburg.boardflow.model.Player
 import cz.nicolsburg.boardflow.model.RecommendationLane
@@ -76,16 +84,18 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -558,6 +568,17 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         _scanRetryResult.value = null
     }
 
+    // The scan being read by Gemini. It is cancelled when the user leaves the scan or the play it
+    // was for, so its answer cannot land in a later play (or switch that play's game).
+    private var scanJob: Job? = null
+
+    fun cancelScan() {
+        scanJob?.cancel()
+        scanJob = null
+        _scanLoading.value = false
+        _scanStreaming.value = false
+    }
+
     fun acceptRetryResult() {
         val retried = _scanRetryResult.value ?: return
         _scanRetryResult.value = null
@@ -649,6 +670,12 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         _pendingWidgetQuickScan.value = false
     }
 
+    // A play-import or session-import link that arrived while the app was already open.
+    private val _pendingDeepLink = MutableStateFlow<android.net.Uri?>(null)
+    val pendingDeepLink: StateFlow<android.net.Uri?> = _pendingDeepLink.asStateFlow()
+    fun requestOpenDeepLink(uri: android.net.Uri) { _pendingDeepLink.value = uri }
+    fun consumeDeepLink() { _pendingDeepLink.value = null }
+
     // Notification taps: a drafted guide opens its Quick Setup, a sync result opens Sync.
     private val _pendingOpenQuickSetup = MutableStateFlow<Int?>(null)
     val pendingOpenQuickSetup: StateFlow<Int?> = _pendingOpenQuickSetup.asStateFlow()
@@ -730,7 +757,8 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
             _scanError.value = "You are offline. Connect to the internet to scan, or enter the play manually."
             return
         }
-        viewModelScope.launch {
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch {
             _scanStartedWithGame.value = (selectedGame?.id ?: 0) != 0
             Log.d(TAG_AUTO_SWITCH, "Scan started; preselectedGame=${selectedGame?.name ?: "none"} scanStartedWithGame=${_scanStartedWithGame.value}")
             _scanLoading.value = true; _scanStreaming.value = false; _scanError.value = null; _extractedPlay.value = null
@@ -1722,9 +1750,11 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    fun fetchBggPlays() {
+    /** [onFailed] lets the Journal say so when it keeps showing the plays it already has. */
+    fun fetchBggPlays(onFailed: () -> Unit = {}) {
         viewModelScope.launch {
             _bggPlaysLoading.value = true; _bggPlaysError.value = null
+            val postedBeforeFetch = postedLocalPlayIds(container.canonicalCollectionStore.getLoggedPlays())
             cz.nicolsburg.boardflow.data.refreshBggPlayCache(prefs, container.canonicalCollectionStore, container.bggRepository)
                 .onSuccess { rawPlays ->
                     val reconciled = reconcileSessionMetadataForRemote(rawPlays)
@@ -1733,11 +1763,11 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                     _bggPlays.value = mergeBggPlayLists(withMemory)
                     seedRosterFromBggHistoryIfEmpty(_bggPlays.value)
                     reconcilePendingLocalPlays(_bggPlays.value)
-                    pruneLocalPlaysDeletedOnBgg(rawPlays)
+                    pruneLocalPlaysDeletedOnBgg(rawPlays, postedBeforeFetch)
                     _bggPlaysCacheAgeMinutes.value = container.canonicalCollectionStore.getBggPlaysCacheAgeMinutes()
                     fetchMissingHistoryThumbnails()
                 }
-                .onFailure { _bggPlaysError.value = it.message }
+                .onFailure { _bggPlaysError.value = it.message; onFailed() }
             _bggPlaysLoading.value = false
         }
     }
@@ -1857,14 +1887,9 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
     private suspend fun reconcilePendingLocalPlays(remote: List<LoggedPlay>) {
         if (remote.isEmpty()) return
         val local = container.canonicalCollectionStore.getLoggedPlays()
-        val pendingMatches = local.mapNotNull { play ->
-            if (play.postedToBgg) return@mapNotNull null
-            val remoteMatch = remote.firstOrNull {
-                it.signatureKey() == play.signatureKey() ||
-                    it.historyCorrelationKey() == play.historyCorrelationKey()
-            } ?: return@mapNotNull null
-            play to remoteMatch
-        }
+        // One to one: a second, identical play logged offline is not the posted copy of the first.
+        val copies = matchLocalCopies(local, remote) { !it.postedToBgg }
+        val pendingMatches = local.mapNotNull { play -> copies[play.id]?.let { play to it } }
         if (pendingMatches.isEmpty()) return
         pendingMatches.forEach { (play, remoteMatch) ->
             promoteLoggedPlayToPosted(play, remoteMatch.id, play.players)
@@ -1874,12 +1899,11 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
 
     // After a full BGG play refresh, remove local plays that carry a real BGG ID but no
     // longer exist on BGG — they were deleted externally (e.g. via the BGG website).
-    private suspend fun pruneLocalPlaysDeletedOnBgg(freshBggPlays: List<LoggedPlay>) {
-        val bggIds = freshBggPlays.mapTo(hashSetOf()) { it.id }
+    // [postedBeforeFetch] is postedLocalPlayIds() taken before the fetch began, so a play posted while
+    // the fetch was running is not mistaken for a deleted one.
+    private suspend fun pruneLocalPlaysDeletedOnBgg(freshBggPlays: List<LoggedPlay>, postedBeforeFetch: Set<String>) {
         val local = container.canonicalCollectionStore.getLoggedPlays()
-        val pruned = local.filter { play ->
-            play.postedToBgg && !play.id.isLikelyLocalUuid() && play.id !in bggIds
-        }
+        val pruned = localPlaysDeletedOnBgg(local, freshBggPlays, postedBeforeFetch)
         if (pruned.isEmpty()) return
         pruned.forEach { container.canonicalCollectionStore.deleteLoggedPlay(it.id) }
         _playHistory.value = container.canonicalCollectionStore.getLoggedPlays()
@@ -1893,15 +1917,14 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
 
         // Optimistic removal: remove from both in-memory state flows immediately so the UI
         // updates without waiting for the BGG network round-trip.
-        val deletedPlay = _bggPlays.value.firstOrNull {
-            it.id == play.id || it.signatureKey() == play.signatureKey()
-        } ?: play
-        _bggPlays.value = _bggPlays.value.filterNot {
-            it.id == play.id || it.signatureKey() == play.signatureKey()
-        }
-        _playHistory.value = _playHistory.value.filter { local ->
-            local.id != play.id && local.signatureKey() != deletedPlay.signatureKey()
-        }
+        // Only this play goes: an identical play (same game, day, players and result) is another play.
+        val deletedPlay = _bggPlays.value.firstOrNull { it.id == play.id }
+            ?: _bggPlays.value.firstOrNull { play.id.isLikelyLocalUuid() && it.signatureKey() == play.signatureKey() }
+            ?: play
+        _bggPlays.value = _bggPlays.value.filterNot { it.id == play.id || it.id == deletedPlay.id }
+        val localCopyIds = matchLocalCopies(_playHistory.value, listOf(deletedPlay)) { it.id.isLikelyLocalUuid() }.keys +
+            play.id + deletedPlay.id
+        _playHistory.value = _playHistory.value.filter { local -> local.id !in localCopyIds }
         clearActiveSessionIfMatchingPlay(deletedPlay)
         onSuccess()
 
@@ -1937,6 +1960,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                 val mightBeAlreadyGone = deleteResult.exceptionOrNull()?.message
                     ?.contains("Unexpected BGG confirm-delete") == true
                 if (mightBeAlreadyGone) {
+                    val postedBeforeFetch = postedLocalPlayIds(container.canonicalCollectionStore.getLoggedPlays())
                     container.bggRepository.getPlays(username)
                         .onSuccess { refreshed ->
                             if (!refreshed.any { it.id == remotePlayId }) {
@@ -1944,7 +1968,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                                 container.canonicalCollectionStore.saveBggPlaysCache(reconciled)
                                 _bggPlays.value = container.canonicalCollectionStore.getBggPlaysCache()
                                 removeLocalCopyOfDeletedBggPlay(remotePlayId, deletedPlay)
-                                pruneLocalPlaysDeletedOnBgg(refreshed)
+                                pruneLocalPlaysDeletedOnBgg(refreshed, postedBeforeFetch)
                                 _bggPlaysCacheAgeMinutes.value = 0L
                                 return@launch
                             }
@@ -1956,13 +1980,14 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
             }
 
             // Delete accepted — refresh cache and clean up local DB copies.
+            val postedBeforeFetch = postedLocalPlayIds(container.canonicalCollectionStore.getLoggedPlays())
             container.bggRepository.getPlays(username)
                 .onSuccess { refreshed ->
                     val reconciled = reconcileSessionMetadataForRemote(refreshed)
                     container.canonicalCollectionStore.saveBggPlaysCache(reconciled)
                     _bggPlays.value = container.canonicalCollectionStore.getBggPlaysCache()
                     removeLocalCopyOfDeletedBggPlay(remotePlayId, deletedPlay)
-                    pruneLocalPlaysDeletedOnBgg(refreshed)
+                    pruneLocalPlaysDeletedOnBgg(refreshed, postedBeforeFetch)
                     _bggPlaysCacheAgeMinutes.value = 0L
                 }
         }
@@ -2176,10 +2201,12 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     private suspend fun removeLocalCopyOfDeletedBggPlay(playId: String, deletedPlay: LoggedPlay?) {
-        val deletedSignature = deletedPlay?.signatureKey()
-        val toRemove = _playHistory.value.filter { localPlay ->
-            localPlay.id == playId || (deletedSignature != null && localPlay.signatureKey() == deletedSignature)
-        }
+        // The row under the BGG id, or the one local copy that never took it; not an identical other play.
+        val local = container.canonicalCollectionStore.getLoggedPlays()
+        val copyIds = deletedPlay
+            ?.let { matchLocalCopies(local, listOf(it.copy(id = playId))) { play -> play.id.isLikelyLocalUuid() }.keys }
+            .orEmpty()
+        val toRemove = local.filter { localPlay -> localPlay.id == playId || localPlay.id in copyIds }
         toRemove.forEach { container.canonicalCollectionStore.deleteLoggedPlay(it.id) }
         if (toRemove.isNotEmpty()) {
             val removedIds = toRemove.mapTo(hashSetOf()) { it.id }
@@ -2272,6 +2299,14 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
             // Shared sheets and fixes from the repo's catalog, at most once a day.
             container.scoreSheetRepository.refreshCatalog(isOnline())
         }
+        // Widgets read the stored plays: redraw them when a play is saved, edited or deleted instead of
+        // leaving them on their own timer. The pause lets a burst of changes settle into one redraw.
+        viewModelScope.launch {
+            _playHistory.drop(1).collectLatest {
+                delay(1_500)
+                container.refreshWidgets()
+            }
+        }
         // The worker posted plays while the app is open: show them as posted straight away.
         viewModelScope.launch {
             PlayPostLock.postedInBackground.collect {
@@ -2310,7 +2345,9 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         val play = store.getLoggedPlays().firstOrNull { it.id == playId } ?: return true
         if (play.postedToBgg) return true
         val players = normalizePlayersForPosting(play.players)
-        val savedPlayId = container.bggRepository.logPlay(gameId = play.gameId, date = LocalDate.parse(play.date), players = players, playerBggUsernames = buildBggUsernameMap(players), durationMinutes = play.durationMinutes, location = play.location, comments = play.comments, quantity = play.quantity, incomplete = play.incomplete, nowInStats = play.nowInStats)
+        // A play imported with a date that is not a date stays unposted; it must not stop the others.
+        val date = play.date.toFlexibleLocalDateOrNull() ?: return false
+        val savedPlayId = container.bggRepository.logPlay(gameId = play.gameId, date = date, players = players, playerBggUsernames = buildBggUsernameMap(players), durationMinutes = play.durationMinutes, location = play.location, comments = play.comments, quantity = play.quantity, incomplete = play.incomplete, nowInStats = play.nowInStats)
             .getOrElse { return false }
         // Moods or a quote may have been added while the post was in flight, so promote the
         // play as it is now and carry its memory over to the BGG id.
@@ -2405,9 +2442,9 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         )
 
         // Optimistic in-memory update so UI reflects changes immediately.
-        _bggPlays.value = _bggPlays.value.map {
-            if (it.id == play.id || it.signatureKey() == play.signatureKey()) updatedPlay else it
-        }
+        val editedBggId = _bggPlays.value.firstOrNull { it.id == play.id }?.id
+            ?: _bggPlays.value.firstOrNull { play.id.isLikelyLocalUuid() && it.signatureKey() == play.signatureKey() }?.id
+        _bggPlays.value = _bggPlays.value.map { if (it.id == editedBggId) updatedPlay else it }
         _playHistory.value = _playHistory.value.map { if (it.id == play.id) updatedPlay else it }
 
         viewModelScope.launch {
@@ -2541,12 +2578,12 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
     private suspend fun updateCachedBggPlay(originalPlay: LoggedPlay, updatedPlay: LoggedPlay) {
         val originalSignature = originalPlay.signatureKey()
         val cached = container.canonicalCollectionStore.getBggPlaysCache()
-        val remoteWithoutOriginal = _bggPlays.value.filterNot {
-            it.id == originalPlay.id || it.signatureKey() == originalSignature
-        }
-        val cachedWithoutOriginal = cached.filterNot {
-            it.id == originalPlay.id || it.signatureKey() == originalSignature
-        }
+        // A play with a BGG id is replaced by id alone, so an identical other play is left as it is.
+        val bySignature = originalPlay.id.isLikelyLocalUuid()
+        fun isOriginal(play: LoggedPlay) =
+            play.id == originalPlay.id || play.id == updatedPlay.id || (bySignature && play.signatureKey() == originalSignature)
+        val remoteWithoutOriginal = _bggPlays.value.filterNot(::isOriginal)
+        val cachedWithoutOriginal = cached.filterNot(::isOriginal)
         val merged = mergeBggPlayLists(listOf(updatedPlay), remoteWithoutOriginal, cachedWithoutOriginal)
         val reconciled = reconcileSessionMetadataForRemote(merged)
         _bggPlays.value = reconciled
@@ -2571,19 +2608,20 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     // --- Export / Import ---
-    fun exportData(includeSensitiveData: Boolean = false): String {
+    /** The backup document. Reads the whole database, so it runs off the main thread. */
+    suspend fun exportData(includeSensitiveData: Boolean = false): String = withContext(Dispatchers.IO) {
         val store = container.canonicalCollectionStore
-        val collection = runBlocking { store.getAllGames() }
-        val loggedPlays = runBlocking { store.getLoggedPlays() }
-        val bggPlays = runBlocking { store.getBggPlaysCache() }
-        val players = runBlocking { store.getPlayers() }
-        val challenges = runBlocking { store.getChallenges() }
-        val gameHints = runBlocking { store.getGameRecognitionHints() }
-        val playerHints = runBlocking { store.getPlayerRecognitionHints() }
-        val userGuides = runBlocking { container.setupGuideRepository.userGuidesJson() }
-        val userSheets = runBlocking { container.scoreSheetRepository.exportJson() }
-        val noSheetMarks = runBlocking { container.scoreSheetRepository.exportNoSheetMarks() }
-        return prefs.exportAll(
+        val collection = store.getAllGames()
+        val loggedPlays = store.getLoggedPlays()
+        val bggPlays = store.getBggPlaysCache()
+        val players = store.getPlayers()
+        val challenges = store.getChallenges()
+        val gameHints = store.getGameRecognitionHints()
+        val playerHints = store.getPlayerRecognitionHints()
+        val userGuides = container.setupGuideRepository.userGuidesJson()
+        val userSheets = container.scoreSheetRepository.exportJson()
+        val noSheetMarks = container.scoreSheetRepository.exportNoSheetMarks()
+        prefs.exportAll(
             includeSensitiveData = includeSensitiveData,
             collectionSnapshot = collection,
             loggedPlays = loggedPlays,
@@ -2625,11 +2663,24 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun importData(json: String) {
+    /**
+     * Restores a backup. [onResult] gets null when it worked, or what was wrong with the file; a file
+     * that cannot be read changes nothing. Sections the backup does not have are left as they are.
+     */
+    fun importData(json: String, onResult: (error: String?) -> Unit = {}) {
         viewModelScope.launch {
-            val imported = prefs.importAll(json)
+            val imported = try {
+                prefs.importAll(json)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onResult(e.message ?: "This file could not be read.")
+                return@launch
+            }
             val importedCollection = imported.collectionSnapshot
-            if (importedCollection.isEmpty()) {
+            if (importedCollection == null) {
+                // The backup has no collection: keep the current one.
+            } else if (importedCollection.isEmpty()) {
                 container.canonicalCollectionStore.clearAllGames()
                 container.canonicalCollectionStore.clearSleeveTracking()
                 _allGames.value = emptyList()
@@ -2640,12 +2691,22 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                 container.canonicalCollectionStore.replaceSleeveTrackingFromGames(importedCollection)
                 updateFromCollection(importedCollection)
             }
-            container.canonicalCollectionStore.replaceLoggedPlays(imported.loggedPlays)
-            _playHistory.value = imported.loggedPlays
-            container.canonicalCollectionStore.saveBggPlaysCache(imported.cachedBggPlays)
-            container.canonicalCollectionStore.replaceAllPlayMemories(imported.loggedPlays + imported.cachedBggPlays)
-            _bggPlays.value = mergeBggPlayLists(imported.cachedBggPlays)
-            _bggPlaysCacheAgeMinutes.value = container.canonicalCollectionStore.getBggPlaysCacheAgeMinutes()
+            val store = container.canonicalCollectionStore
+            imported.loggedPlays?.let { plays ->
+                store.replaceLoggedPlays(plays)
+                _playHistory.value = plays
+            }
+            imported.cachedBggPlays?.let { plays ->
+                store.saveBggPlaysCache(plays)
+                _bggPlays.value = mergeBggPlayLists(plays)
+                _bggPlaysCacheAgeMinutes.value = store.getBggPlaysCacheAgeMinutes()
+            }
+            if (imported.loggedPlays != null || imported.cachedBggPlays != null) {
+                // Memories ride on the plays; a section the backup lacks keeps the memories it has now.
+                store.replaceAllPlayMemories(
+                    (imported.loggedPlays ?: store.getLoggedPlays()) + (imported.cachedBggPlays ?: store.getBggPlaysCache())
+                )
+            }
             if (imported.players.isNotEmpty())
                 container.canonicalCollectionStore.replacePlayers(imported.players)
             if (imported.challenges.isNotEmpty())
@@ -2676,6 +2737,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
             loadPlayers()
             loadRecentGames()
             loadChallenges()
+            onResult(null)
         }
     }
 
@@ -2684,6 +2746,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
      * a real result, but keep the players already entered.
      */
     fun prepareScanFromLogPlay() {
+        cancelScan()
         cancelBackgroundRetry()
         _extractedPlay.value = null
         _scanError.value = null
@@ -2694,6 +2757,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun clearExtractedPlay() {
+        cancelScan()
         cancelBackgroundRetry()
         _extractedPlay.value = null
         _editablePlayers.value = emptyList()
@@ -3776,109 +3840,8 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
 
 }
 
-private fun mergeHistorySources(local: List<LoggedPlay>, remote: List<LoggedPlay>): List<LoggedPlay> {
-    val remoteIds = remote.mapTo(hashSetOf()) { it.id }
-    val remoteCorrelationKeys = remote.mapTo(hashSetOf()) { it.historyCorrelationKey() }
-    val localOnly = local.filterNot { play ->
-        play.id in remoteIds || (play.id.isLikelyLocalUuid() && play.historyCorrelationKey() in remoteCorrelationKeys)
-    }
-    val combined = (localOnly + remote).sortedWith(compareByDescending<LoggedPlay> { it.date }.thenByDescending { it.id })
-    // Guarantee unique IDs — LazyColumn keys must not repeat
-    val seenIds = hashSetOf<String>()
-    return combined.filter { seenIds.add(it.id) }
-}
-
-private fun mergeBggPlayLists(vararg lists: List<LoggedPlay>): List<LoggedPlay> {
-    val bySignature = linkedMapOf<String, LoggedPlay>()
-    lists.asSequence()
-        .flatMap { it.asSequence() }
-        .forEach { play ->
-            val signature = play.signatureKey()
-            val existing = bySignature[signature]
-            bySignature[signature] = when {
-                existing == null -> play
-                existing.prefersRemoteIdentityOver(play) -> existing
-                play.prefersRemoteIdentityOver(existing) -> play
-                else -> existing
-            }
-        }
-    // Secondary dedup by ID: two plays can share an ID with different signatures
-    // (e.g. BGG re-uses an ID, or normalization diverges). Keep the remote/posted one.
-    val byId = linkedMapOf<String, LoggedPlay>()
-    bySignature.values.forEach { play ->
-        val existing = byId[play.id]
-        byId[play.id] = when {
-            existing == null -> play
-            existing.prefersRemoteIdentityOver(play) -> existing
-            play.prefersRemoteIdentityOver(existing) -> play
-            else -> existing
-        }
-    }
-    return byId.values.sortedWith(compareByDescending<LoggedPlay> { it.date }.thenByDescending { it.id })
-}
-
-private fun LoggedPlay.prefersRemoteIdentityOver(other: LoggedPlay): Boolean {
-    val thisRemote = !id.isLikelyLocalUuid()
-    val otherRemote = !other.id.isLikelyLocalUuid()
-    return when {
-        thisRemote && !otherRemote -> true
-        !thisRemote && otherRemote -> false
-        postedToBgg && !other.postedToBgg -> true
-        !postedToBgg && other.postedToBgg -> false
-        else -> false
-    }
-}
-
-private fun LoggedPlay.signatureKey(): String {
-    val normalizedPlayers = players.joinToString("|") { player ->
-        listOf(
-            player.name.trim().lowercase(),
-            player.score.trim(),
-            player.isWinner.toString(),
-            player.rating.trim()
-        ).joinToString("~")
-    }
-    return listOf(
-        gameId.toString(),
-        gameName.trim().lowercase(),
-        date,
-        durationMinutes.toString(),
-        location.trim().lowercase(),
-        comments.trim().lowercase(),
-        quantity.toString(),
-        incomplete.toString(),
-        nowInStats.toString(),
-        normalizedPlayers
-    ).joinToString("||")
-}
-
-private fun LoggedPlay.historyCorrelationKey(): String {
-    val normalizedPlayers = players.joinToString("|") { player ->
-        listOf(
-            player.name.trim().lowercase(),
-            player.score.trim(),
-            player.isWinner.toString(),
-            player.color.trim().lowercase()
-        ).joinToString("~")
-    }
-    return listOf(
-        gameId.toString(),
-        date,
-        durationMinutes.toString(),
-        quantity.toString(),
-        incomplete.toString(),
-        location.trim().lowercase(),
-        normalizedPlayers
-    ).joinToString("||")
-}
-
 private fun String.toLocalDateOrNull(): LocalDate? =
     toFlexibleLocalDateOrNull()
-
-private fun String.isLikelyLocalUuid(): Boolean {
-    return Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
-        .matches(this)
-}
 
 private fun findRelatedGames(game: BggGame, collection: List<BggGame>): GameRelations {
     val name = game.name.trim()

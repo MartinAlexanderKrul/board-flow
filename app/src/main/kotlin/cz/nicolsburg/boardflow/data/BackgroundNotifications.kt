@@ -42,7 +42,8 @@ object BackgroundNotifications {
         )
     }
 
-    fun progress(context: Context, title: String, text: String, @DrawableRes icon: Int, openIntent: Intent): Notification {
+    /** [requestCode] tells two running tasks' tap actions apart (two drafts open different games). */
+    fun progress(context: Context, title: String, text: String, @DrawableRes icon: Int, openIntent: Intent, requestCode: Int = 0): Notification {
         ensureChannels(context)
         return NotificationCompat.Builder(context, CHANNEL_PROGRESS)
             .setSmallIcon(icon)
@@ -52,7 +53,7 @@ object BackgroundNotifications {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
-            .setContentIntent(pendingIntent(context, 0, openIntent))
+            .setContentIntent(pendingIntent(context, requestCode, openIntent))
             .build()
     }
 
@@ -68,7 +69,14 @@ object BackgroundNotifications {
             .setContentIntent(pendingIntent(context, id, openIntent))
             .setAutoCancel(true)
             .build()
-        runCatching { NotificationManagerCompat.from(context).notify(id, notification) }
+        try {
+            NotificationManagerCompat.from(context).notify(id, notification)
+        } catch (_: SecurityException) {
+            // The permission was taken away between the check and the post.
+            return false
+        } catch (_: RuntimeException) {
+            return false
+        }
         return true
     }
 
