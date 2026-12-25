@@ -1158,7 +1158,14 @@ fun HistoryScreen(
                     )
                 }
                 if (statsShowsCollection) {
-                    CollectionStatsTab(collectionItems, onMarkAsPlayed, historyPlayCounts, onGameTapped = { selectedGame = it })
+                    val ownedExpansionIds by viewModel.ownedExpansionIds.collectAsState()
+                    CollectionStatsTab(
+                        games = collectionItems,
+                        onMarkAsPlayed = onMarkAsPlayed,
+                        historyPlayCounts = historyPlayCounts,
+                        expansionIds = ownedExpansionIds,
+                        onGameTapped = { selectedGame = it }
+                    )
                 } else StatsContent(
                     stats = playStats,
                     statsTimeRange = statsTimeRange,

@@ -27,8 +27,8 @@ android {
         applicationId = "cz.nicolsburg.boardflow"
         minSdk = 26
         targetSdk = 36
-        versionCode = 672
-        versionName = "6.7.2"
+        versionCode = 680
+        versionName = "6.8.0"
 
         buildConfigField(
             "String",
